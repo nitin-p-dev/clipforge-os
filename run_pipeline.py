@@ -15,6 +15,7 @@ from core.config import Settings, get_settings, is_configured_value
 from core.director import generate_clip_manifest
 from core.ingest import ingest_source
 from core.models import ClipManifest, TransformConfig
+from core.renderer import render_job_clips
 from core.transcribe import transcribe_audio
 
 STAGES = ("ingest", "transcribe", "director", "render", "publish")
@@ -247,10 +248,55 @@ def _run_live_pipeline(
         console.print("[green]Stopped cleanly after director.[/green]")
         return 0
 
-    # Phase 3-4 boundary notice
+    # Stage 4: Phase 3 Transformative Video & Audio Rendering
     console.print(
-        "[yellow]Phase 2 complete (clip_manifest.json generated). "
-        "Rendering (Phase 3) and Supabase publishing (Phase 4) are not wired yet.[/yellow]"
+        f"[bold cyan][4/4 Render][/bold cyan] Rendering {len(manifest.clips)} vertical "
+        f"1080x1920 clip(s) (B-roll -> Reframe -> Sidechain Audio -> Karaoke ASS)..."
+    )
+    rendered_clips, report_path = render_job_clips(
+        job_id=ingested.job_id,
+        source_video_path=ingested.video_path,
+        source_audio_path=ingested.audio_path,
+        source_width=ingested.width,
+        source_height=ingested.height,
+        transcript=transcript,
+        manifest=manifest,
+        work_root=settings.paths.work_dir,
+        output_root=settings.paths.output_dir,
+        bgm_dir=settings.paths.bgm_dir,
+        sfx_dir=settings.paths.sfx_dir,
+        fonts_dir=settings.paths.fonts_dir,
+        pixabay_api_key=settings.pixabay_api_key,
+        pexels_api_key=settings.pexels_api_key,
+    )
+    render_table = Table(title=f"Rendered Reels ({ingested.job_id})", box=_table_box())
+    render_table.add_column("#", justify="right", style="cyan")
+    render_table.add_column("File", style="white")
+    render_table.add_column("Duration", justify="right")
+    render_table.add_column("Size (MB)", justify="right")
+    render_table.add_column("Encoder", style="green")
+    render_table.add_column("B-Roll", justify="right")
+    render_table.add_column("SFX", justify="right")
+    for idx, rc in enumerate(rendered_clips, start=1):
+        render_table.add_row(
+            str(idx),
+            rc.output_path.name,
+            f"{rc.duration_sec:.1f}s",
+            f"{rc.file_size_bytes / (1024 * 1024):.2f}",
+            rc.encoder_used,
+            str(rc.broll_count),
+            str(rc.sfx_count),
+        )
+    console.print(render_table)
+    console.print(f"  Render report : {report_path}")
+
+    if stop_after == "render":
+        console.print("[green]Stopped cleanly after render.[/green]")
+        return 0
+
+    console.print(
+        "[yellow]Phase 3 complete (rendered MP4s + render_report.json). "
+        "Supabase upload & multi-platform auto-publishing (Phase 4) are not wired yet.[/yellow]"
     )
     return 0
 
