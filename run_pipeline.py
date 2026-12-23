@@ -1,4 +1,4 @@
-"""ClipForge-OS CLI entrypoint for clipping, rendering, and queue ingestion."""
+"""ClipForge-OS CLI entrypoint wiring Phase 2 (ingest -> transcribe -> director)."""
 
 from __future__ import annotations
 
@@ -7,11 +7,28 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core.config import Settings, get_settings
+from rich import box
+from rich.console import Console
+from rich.table import Table
+
+from core.config import Settings, get_settings, is_configured_value
 from core.director import generate_clip_manifest
-from core.ingest import download_source_video
-from core.models import ClipManifest
+from core.ingest import ingest_source
+from core.models import ClipManifest, TransformConfig
 from core.transcribe import transcribe_audio
+
+STAGES = ("ingest", "transcribe", "director", "render", "publish")
+
+
+def _make_console() -> Console:
+    enc = (getattr(sys.stdout, "encoding", None) or "").lower()
+    use_utf8 = "utf" in enc
+    return Console(no_color=False, legacy_windows=not use_utf8, highlight=False)
+
+
+def _table_box() -> box.Box:
+    enc = (getattr(sys.stdout, "encoding", None) or "").lower()
+    return box.SIMPLE_HEAVY if "utf" in enc else box.ASCII
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -22,17 +39,24 @@ def _build_parser() -> argparse.ArgumentParser:
             "monetization-safe vertical shorts."
         ),
     )
-    parser.add_argument(
+    source_group = parser.add_mutually_exclusive_group()
+    source_group.add_argument(
         "--url",
         type=str,
         default=None,
-        help="Source YouTube/video URL to download, clip, and enqueue.",
+        help="Source YouTube/Twitch/video URL to download and process.",
+    )
+    source_group.add_argument(
+        "--file",
+        type=Path,
+        default=None,
+        help="Path to a local MP4/MKV/MOV source video file.",
     )
     parser.add_argument(
         "--max-clips",
         type=int,
-        default=3,
-        help="Maximum number of high-virality clips to generate (default: 3).",
+        default=5,
+        help="Maximum number of high-virality clips to generate (default: 5).",
     )
     parser.add_argument(
         "--interval-hours",
@@ -44,98 +68,198 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--cookies",
+        type=Path,
+        default=None,
+        help="Optional path to cookies.txt for yt-dlp (overrides YT_COOKIES_PATH).",
+    )
+    parser.add_argument(
+        "--stop-after",
+        choices=STAGES,
+        default=None,
+        help="Stop cleanly after the specified stage (e.g., --stop-after director).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help=(
             "Validate configuration and preview clip scheduling using the sample "
-            "manifest without downloading, rendering, or writing to Supabase."
+            "manifest without downloading, transcribing, rendering, or uploading."
         ),
     )
     return parser
 
 
+def _print_manifest_table(
+    console: Console,
+    manifest: ClipManifest,
+    interval_hours: int,
+    title: str,
+) -> None:
+    now_utc = datetime.now(timezone.utc)
+    table = Table(title=title, box=_table_box(), show_lines=False)
+    table.add_column("#", justify="right", style="cyan")
+    table.add_column("Clip ID", style="white")
+    table.add_column("Window", justify="right")
+    table.add_column("Dur", justify="right")
+    table.add_column("Score", justify="right", style="green")
+    table.add_column("Mood", style="magenta")
+    table.add_column("Hook Title", style="bold")
+    table.add_column("B-Roll", justify="right")
+    table.add_column("SFX", justify="right")
+    table.add_column("Scheduled (UTC)")
+
+    for idx, clip in enumerate(manifest.clips, start=1):
+        slot = now_utc + timedelta(hours=(idx - 1) * interval_hours)
+        table.add_row(
+            str(idx),
+            clip.clip_id,
+            f"{clip.start_sec:.1f}s-{clip.end_sec:.1f}s",
+            f"{clip.duration_sec:.1f}s",
+            f"{clip.virality_score}/100",
+            clip.bgm_mood,
+            clip.hook_title,
+            str(len(clip.broll_cuts)),
+            str(len(clip.sfx_cues)),
+            slot.strftime("%Y-%m-%d %H:%M"),
+        )
+    console.print(table)
+
+
 def _run_dry_run(
+    console: Console,
     settings: Settings,
-    source_url: str | None,
+    source_label: str | None,
     max_clips: int,
     interval_hours: int,
 ) -> int:
-    """Validate settings + example manifest and print a dry-run schedule preview."""
     sample_manifest_path: Path = settings.paths.schemas_dir / "clip_manifest.example.json"
     manifest = ClipManifest.model_validate_json(
         sample_manifest_path.read_text(encoding="utf-8")
     )
-
-    selected_clips = manifest.clips[:max_clips]
-    now_utc = datetime.now(timezone.utc)
+    selected = manifest.model_copy(update={"clips": manifest.clips[:max_clips]})
     enabled = settings.enabled_platforms() or ["none"]
 
-    print("=" * 72)
-    print("ClipForge-OS Dry-Run Preview")
-    print("=" * 72)
-    print(f"Source URL        : {source_url or manifest.source_url}")
-    print(f"Max Clips         : {max_clips} (previewing {len(selected_clips)})")
-    print(f"Interval Hours    : {interval_hours}h")
-    print(f"Enabled Platforms : {', '.join(enabled)}")
-    print(f"B-Roll Priority   : {' -> '.join(settings.broll_provider_priority())}")
-    print(f"Supabase Bucket   : {settings.supabase_bucket}")
-    print("-" * 72)
+    console.print(f"[bold]ClipForge-OS Dry-Run Preview[/bold]")
+    console.print(f"Source            : {source_label or manifest.source_url}")
+    console.print(f"Max Clips         : {max_clips} (previewing {len(selected.clips)})")
+    console.print(f"Interval Hours    : {interval_hours}h")
+    console.print(f"Enabled Platforms : {', '.join(enabled)}")
+    console.print(f"B-Roll Priority   : {' -> '.join(settings.broll_provider_priority())}")
+    console.print(f"Gemini Model      : {settings.gemini_model}")
+    console.print(f"Supabase Bucket   : {settings.supabase_bucket}")
 
-    for idx, clip in enumerate(selected_clips):
-        slot = now_utc + timedelta(hours=idx * interval_hours)
-        print(
-            f"[{idx + 1}] {clip.clip_id} | {clip.duration_sec:.1f}s | "
-            f"Score {clip.virality_score}/100 | Mood: {clip.bgm_mood}"
-        )
-        print(f"    Hook      : {clip.hook_title}")
-        print(
-            f"    Assets    : {len(clip.broll_cuts)} B-roll cuts, "
-            f"{len(clip.sfx_cues)} SFX cues"
-        )
-        print(f"    Scheduled : {slot.isoformat()}")
-
-    print("=" * 72)
-    print("Dry run complete. Phase 2-4 modules will execute live rendering/upload.")
+    _print_manifest_table(
+        console=console,
+        manifest=selected,
+        interval_hours=interval_hours,
+        title="Sample Clip Manifest Preview",
+    )
+    console.print("Dry run complete. No files downloaded or uploaded.")
     return 0
 
 
 def _run_live_pipeline(
+    console: Console,
     settings: Settings,
-    source_url: str,
+    source: str | Path,
     max_clips: int,
     interval_hours: int,
+    cookies_path: Path | None,
+    stop_after: str | None,
 ) -> int:
-    """Orchestrate Phase 2 ingest -> transcribe -> direct -> render -> enqueue."""
-    missing = settings.missing_pipeline_keys()
-    if missing:
-        print(
-            f"[ERROR] Missing required pipeline environment keys: {', '.join(missing)}. "
-            "Configure .env or cloud secrets before running live mode.",
-            file=sys.stderr,
-        )
-        return 1
+    # Check only keys needed for the requested stage scope.
+    if stop_after not in {"ingest", "transcribe"}:
+        if not is_configured_value(settings.gemini_api_key):
+            console.print(
+                "[ERROR] GEMINI_API_KEY is missing or still a placeholder in .env / secrets.",
+                style="bold red",
+            )
+            return 1
 
     settings.paths.ensure_runtime_dirs()
+    effective_cookies = cookies_path if cookies_path is not None else settings.yt_cookies_path
 
-    # Phase 2 entrypoints (implemented incrementally in Phases 2-4)
-    source = download_source_video(url=source_url, output_dir=settings.paths.work_dir)
-    transcript = transcribe_audio(audio_path=source.audio_path)
+    # Stage 1: Ingest
+    console.print(f"[bold cyan][1/3 Ingest][/bold cyan] Processing source: {source}")
+    ingested = ingest_source(
+        source=source,
+        work_root=settings.paths.work_dir,
+        cookies_path=effective_cookies,
+    )
+    console.print(
+        f"  Job ID: {ingested.job_id} | Title: {ingested.title} | "
+        f"{ingested.width}x{ingested.height} @ {ingested.fps}fps | "
+        f"{ingested.duration_sec:.1f}s"
+    )
+    console.print(f"  Audio : {ingested.audio_path}")
+    if stop_after == "ingest":
+        console.print("[green]Stopped cleanly after ingest.[/green]")
+        return 0
+
+    # Stage 2: Word-Level Transcription
+    transcript_cache = ingested.job_dir / "transcript.json"
+    cache_label = "loading cache" if transcript_cache.is_file() else "running faster-whisper"
+    console.print(
+        f"[bold cyan][2/3 Transcribe][/bold cyan] {cache_label} -> {transcript_cache}"
+    )
+    transcript = transcribe_audio(
+        audio_path=ingested.audio_path,
+        model_size=settings.whisper_model,
+        cache_path=transcript_cache,
+    )
+    console.print(
+        f"  Language: {transcript.language} ({transcript.language_probability:.2f}) | "
+        f"Segments: {len(transcript.segments)} | Words: {len(transcript.words)}"
+    )
+    if stop_after == "transcribe":
+        console.print("[green]Stopped cleanly after transcribe.[/green]")
+        return 0
+
+    # Stage 3: Gemini Viral Director
+    manifest_path = ingested.job_dir / "clip_manifest.json"
+    console.print(
+        f"[bold cyan][3/3 Director][/bold cyan] Directing up to {max_clips} viral clips "
+        f"with model '{settings.gemini_model}'..."
+    )
+    transform_cfg = TransformConfig(watermark_text=settings.channel_watermark_text)
     manifest = generate_clip_manifest(
         transcript=transcript,
-        source_url=source_url,
-        source_title=source.title,
-        source_duration_sec=source.duration_sec,
+        source_url=ingested.source_url,
+        source_title=ingested.title,
+        source_duration_sec=ingested.duration_sec,
         max_clips=max_clips,
+        transform_config=transform_cfg,
         api_key=settings.gemini_api_key,
+        model_name=settings.gemini_model,
+        channel_name=ingested.channel_name,
+        output_path=manifest_path,
     )
-    print(f"Generated manifest with {len(manifest.clips)} clips (interval={interval_hours}h).")
+    console.print(f"  Saved manifest: {manifest_path}")
+    _print_manifest_table(
+        console=console,
+        manifest=manifest,
+        interval_hours=interval_hours,
+        title=f"Generated Clips ({ingested.job_id})",
+    )
+
+    if stop_after == "director":
+        console.print("[green]Stopped cleanly after director.[/green]")
+        return 0
+
+    # Phase 3-4 boundary notice
+    console.print(
+        "[yellow]Phase 2 complete (clip_manifest.json generated). "
+        "Rendering (Phase 3) and Supabase publishing (Phase 4) are not wired yet.[/yellow]"
+    )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    console = _make_console()
     args = _build_parser().parse_args(argv)
     if args.max_clips < 1:
-        print("[ERROR] --max-clips must be >= 1.", file=sys.stderr)
+        console.print("[ERROR] --max-clips must be >= 1.", style="bold red")
         return 2
 
     settings = get_settings()
@@ -145,37 +269,45 @@ def main(argv: list[str] | None = None) -> int:
         else settings.default_post_interval_hours
     )
     if interval_hours < 1:
-        print("[ERROR] --interval-hours must be >= 1.", file=sys.stderr)
+        console.print("[ERROR] --interval-hours must be >= 1.", style="bold red")
         return 2
 
+    source_arg: str | Path | None = args.url if args.url else args.file
     if args.dry_run:
+        source_label = str(source_arg) if source_arg is not None else None
         return _run_dry_run(
+            console=console,
             settings=settings,
-            source_url=args.url,
+            source_label=source_label,
             max_clips=args.max_clips,
             interval_hours=interval_hours,
         )
 
-    if not args.url:
-        print(
-            "[ERROR] --url is required unless --dry-run is specified.",
-            file=sys.stderr,
+    if source_arg is None:
+        console.print(
+            "[ERROR] Provide either --url or --file (unless --dry-run is specified).",
+            style="bold red",
         )
         return 2
 
     try:
         return _run_live_pipeline(
+            console=console,
             settings=settings,
-            source_url=args.url,
+            source=source_arg,
             max_clips=args.max_clips,
             interval_hours=interval_hours,
+            cookies_path=args.cookies,
+            stop_after=args.stop_after,
         )
     except NotImplementedError as exc:
-        print(
-            f"[INFO] Live pipeline reached Phase 2-4 stub ({exc}). "
-            "Use --dry-run during Phase 1.",
-            file=sys.stderr,
+        console.print(
+            f"[INFO] Reached unimplemented stub ({exc}). Use --stop-after director during Phase 2.",
+            style="yellow",
         )
+        return 1
+    except Exception as exc:
+        console.print(f"[ERROR] Pipeline failed: {exc}", style="bold red")
         return 1
 
 

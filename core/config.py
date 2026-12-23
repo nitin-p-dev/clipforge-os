@@ -95,6 +95,9 @@ class Settings(BaseModel):
 
     # AI & B-Roll Providers
     gemini_api_key: Optional[str] = Field(default=None)
+    gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1, max_length=80)
+    whisper_model: Optional[str] = Field(default=None, max_length=40)
+    yt_cookies_path: Optional[Path] = Field(default=None)
     pixabay_api_key: Optional[str] = Field(default=None)
     pexels_api_key: Optional[str] = Field(default=None)
 
@@ -156,8 +159,14 @@ class Settings(BaseModel):
             load_dotenv(dotenv_path=candidate_env, override=False)
             loaded_path = candidate_env
 
+        raw_cookies = _clean_env_str(os.getenv("YT_COOKIES_PATH"))
+        cookies_path = Path(raw_cookies).expanduser() if raw_cookies else None
+
         return cls(
             gemini_api_key=_clean_env_str(os.getenv("GEMINI_API_KEY")),
+            gemini_model=_clean_env_str(os.getenv("GEMINI_MODEL")) or "gemini-3.5-flash-lite",
+            whisper_model=_clean_env_str(os.getenv("WHISPER_MODEL")),
+            yt_cookies_path=cookies_path,
             pixabay_api_key=_clean_env_str(os.getenv("PIXABAY_API_KEY")),
             pexels_api_key=_clean_env_str(os.getenv("PEXELS_API_KEY")),
             supabase_url=_clean_env_str(os.getenv("SUPABASE_URL")),
