@@ -1,0 +1,141 @@
+{
+  "schema_version": "1.0.0",
+  "source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+  "source_title": "How Solo Founders Build Automated Distribution Engines in 2026",
+  "source_duration_sec": 1842.5,
+  "channel_name": "Founder Systems Lab",
+  "generated_at": "2026-12-23T21:00:00Z",
+  "transform_config": {
+    "target_width": 1080,
+    "target_height": 1920,
+    "fps": 30,
+    "face_tracking_enabled": true,
+    "face_smoothing_window": 0.8,
+    "min_broll_coverage_ratio": 0.25,
+    "bgm_ducking_threshold_db": -24.0,
+    "bgm_ducking_ratio": 6.0,
+    "bgm_base_volume_db": -16.0,
+    "hook_banner_enabled": true,
+    "hook_banner_duration_sec": 5.0,
+    "watermark_text": "@ClipForgeLab",
+    "caption_style": {
+      "font_name": "Montserrat ExtraBold",
+      "font_size": 64,
+      "primary_color": "&H00FFFFFF",
+      "highlight_color": "&H0000FFFF",
+      "outline_color": "&H00000000",
+      "outline_width": 4.0,
+      "shadow_depth": 2.0,
+      "max_words_per_line": 3,
+      "alignment": 2,
+      "margin_v": 380,
+      "uppercase": true,
+      "karaoke_mode": true
+    },
+    "prefer_nvenc": true
+  },
+  "clips": [
+    {
+      "clip_id": "clip_01_distribution_flywheel",
+      "start_sec": 142.0,
+      "end_sec": 194.5,
+      "duration_sec": 52.5,
+      "virality_score": 91,
+      "hook_title": "Why Great Products Still Die Invisible",
+      "caption_text": "Most builders spend 90% of their time coding and 10% distributing. Flip that ratio with an automated content flywheel.",
+      "hashtags": [
+        "#solofounder",
+        "#contentautomation",
+        "#growthsystems",
+        "#shorts"
+      ],
+      "bgm_mood": "intense",
+      "broll_cuts": [
+        {
+          "start_offset": 4.5,
+          "duration": 4.0,
+          "search_query": "software developer coding late night laptop",
+          "transition": "zoom_in"
+        },
+        {
+          "start_offset": 18.0,
+          "duration": 5.5,
+          "search_query": "analytics dashboard rising graph screen",
+          "transition": "crossfade"
+        },
+        {
+          "start_offset": 33.5,
+          "duration": 4.5,
+          "search_query": "server room glowing data network",
+          "transition": "whip_pan"
+        }
+      ],
+      "sfx_cues": [
+        {
+          "timestamp_offset": 0.1,
+          "sfx_type": "boom",
+          "volume_db": -6.0
+        },
+        {
+          "timestamp_offset": 4.4,
+          "sfx_type": "whoosh",
+          "volume_db": -9.0
+        },
+        {
+          "timestamp_offset": 17.8,
+          "sfx_type": "pop",
+          "volume_db": -10.0
+        },
+        {
+          "timestamp_offset": 33.2,
+          "sfx_type": "riser",
+          "volume_db": -8.0
+        }
+      ],
+      "reasoning": "Opens with a contrarian statement within the first 2 seconds and delivers a concrete 3-step distribution framework with clear visual B-roll beats."
+    },
+    {
+      "clip_id": "clip_02_zero_cost_stack",
+      "start_sec": 715.0,
+      "end_sec": 756.0,
+      "duration_sec": 41.0,
+      "virality_score": 87,
+      "hook_title": "Run Full Video Pipelines For Zero Dollars",
+      "caption_text": "You do not need an expensive GPU workstation to publish daily short-form clips across three platforms.",
+      "hashtags": [
+        "#aitools",
+        "#videopipeline",
+        "#buildinpublic",
+        "#reels"
+      ],
+      "bgm_mood": "motivational",
+      "broll_cuts": [
+        {
+          "start_offset": 6.0,
+          "duration": 4.5,
+          "search_query": "cloud computing abstract blue technology",
+          "transition": "crossfade"
+        },
+        {
+          "start_offset": 21.0,
+          "duration": 5.0,
+          "search_query": "smartphone social media video feed scrolling",
+          "transition": "slide_left"
+        }
+      ],
+      "sfx_cues": [
+        {
+          "timestamp_offset": 0.15,
+          "sfx_type": "whoosh",
+          "volume_db": -8.5
+        },
+        {
+          "timestamp_offset": 20.9,
+          "sfx_type": "glitch",
+          "volume_db": -10.5
+        }
+      ],
+      "reasoning": "Strong cost-saving value proposition backed by concrete free-tier cloud orchestration details."
+    }
+  ]
+}

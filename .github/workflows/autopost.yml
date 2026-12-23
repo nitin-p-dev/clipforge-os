@@ -1,0 +1,62 @@
+name: ClipForge-OS AutoPost
+
+on:
+  schedule:
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run scheduler validation without publishing"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: clipforge-autopost
+  cancel-in-progress: false
+
+jobs:
+  autopost:
+    name: Publish Due Clips
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements-publisher.txt"
+
+      - name: Install lightweight publisher dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-publisher.txt
+
+      - name: Run scheduled multi-platform publisher
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SUPABASE_BUCKET: ${{ secrets.SUPABASE_BUCKET || 'clips' }}
+          ENABLE_INSTAGRAM: ${{ secrets.ENABLE_INSTAGRAM || 'true' }}
+          ENABLE_YOUTUBE: ${{ secrets.ENABLE_YOUTUBE || 'false' }}
+          ENABLE_FACEBOOK: ${{ secrets.ENABLE_FACEBOOK || 'false' }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          DEFAULT_POST_INTERVAL_HOURS: ${{ secrets.DEFAULT_POST_INTERVAL_HOURS || '4' }}
+          MAX_DAILY_POSTS_PER_PLATFORM: ${{ secrets.MAX_DAILY_POSTS_PER_PLATFORM || '4' }}
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python -m publisher.scheduler_worker --dry-run
+          else
+            python -m publisher.scheduler_worker
+          fi
