@@ -15,6 +15,12 @@ token.json
 *.wav
 *.mp3
 *.m4a
+# Keep curated royalty-free mood BGM & real SFX tracked for cloud GPU runners
+!assets/bgm/**/*.mp3
+!assets/sfx/*.mp3
+!assets/sfx/boom.wav
+!assets/sfx/whoosh.wav
+!assets/sfx/glitch.wav
 *.ass
 *.srt
 work/

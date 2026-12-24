@@ -120,17 +120,30 @@ def main() -> int:
 
     # 1. Starter SFX & BGM assets
     asset_summary = ensure_starter_assets(settings.paths.assets_dir)
+    import tempfile
+
     for req_sfx in ("whoosh.wav", "riser.wav", "pop.wav", "boom.wav", "glitch.wav"):
         assert (settings.paths.sfx_dir / req_sfx).is_file(), f"Missing {req_sfx}"
     for mood_dir in ("comedy", "energetic", "dramatic", "podcast"):
         assert (settings.paths.bgm_dir / mood_dir).is_dir(), f"Missing assets/bgm/{mood_dir}/"
-    # Verify ALLOW_SYNTHETIC_BGM=false skips synthetic podcast_default.wav for comedy/podcast
-    assert select_bgm_track("comedy", settings.paths.bgm_dir, allow_synthetic=False) is None
-    assert select_bgm_track("podcast", settings.paths.bgm_dir, allow_synthetic=False) is None
+        picked = select_bgm_track(mood_dir, settings.paths.bgm_dir, allow_synthetic=False)
+        assert picked is not None and picked.suffix.lower() == ".mp3", (
+            f"Expected real .mp3 BGM for '{mood_dir}', got {picked}"
+        )
+        assert picked.parent.name == mood_dir, (
+            f"Expected '{mood_dir}' track from subfolder, got {picked}"
+        )
+    # Also verify ALLOW_SYNTHETIC_BGM=false skips synthetic podcast_default.wav when no real track exists
+    with tempfile.TemporaryDirectory() as tmp:
+        synth_only = Path(tmp) / "bgm"
+        synth_only.mkdir(parents=True, exist_ok=True)
+        (synth_only / "podcast_default.wav").write_bytes(b"RIFF")
+        assert select_bgm_track("comedy", synth_only, allow_synthetic=False) is None
+        assert select_bgm_track("podcast", synth_only, allow_synthetic=False) is None
     print(
-        f"[PASS] Starter assets & mood folders ready (SFX created={len(asset_summary['sfx_created'])}, "
-        f"BGM created={len(asset_summary['bgm_created'])}, font={asset_summary['font_name']}, "
-        "comedy/podcast skip synthetic BGM by default)."
+        f"[PASS] Starter assets & real mood BGM packs verified "
+        f"(font={asset_summary['font_name']}, all 4 moods resolve real .mp3 tracks, "
+        "synthetic fallback disabled when no real track exists)."
     )
 
     # 2. Query simplification check
