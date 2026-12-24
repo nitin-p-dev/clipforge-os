@@ -269,6 +269,35 @@ def _resolve_cookies_file(cookies_path: Path | None) -> Path | None:
     return None
 
 
+_BOT_CHECK_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "use --cookies",
+    "cookies-from-browser",
+    "login required",
+    "bot detection",
+    "http error 403",
+    "http error 429",
+)
+
+
+def _is_bot_check_error(exc: Exception) -> bool:
+    """Return True when yt-dlp fails due to YouTube bot-check / sign-in gating."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _BOT_CHECK_MARKERS)
+
+
+def _prepare_writable_cookies(cookies_file: Path, job_dir: Path) -> Path:
+    """Copy cookies into job_dir so read-only mounts (e.g. /kaggle/input) never fail."""
+    tmp_cookies = job_dir / "yt_cookies_tmp.txt"
+    shutil.copy2(cookies_file, tmp_cookies)
+    try:
+        tmp_cookies.chmod(0o644)
+    except OSError:
+        pass
+    return tmp_cookies
+
+
 def _download_url_with_ytdlp(
     url: str,
     job_dir: Path,
@@ -300,25 +329,82 @@ def _download_url_with_ytdlp(
         f"best[ext=mp4][height<={max_height}]/"
         f"best[height<={max_height}]/best"
     )
-    ydl_opts: dict[str, Any] = {
-        "format": format_selector,
-        "merge_output_format": "mp4",
-        "outtmpl": str(job_dir / "source.%(ext)s"),
-        "noplaylist": True,
-        "quiet": False,
-        "no_warnings": True,
-        "retries": 3,
-        "fragment_retries": 3,
-    }
-    if cookies_file is not None:
-        ydl_opts["cookiefile"] = str(cookies_file)
-
     ffmpeg_exe = shutil.which("ffmpeg")
-    if ffmpeg_exe:
-        ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_exe).parent)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    is_youtube = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+    tmp_cookies: Path | None = None
+    attempts: list[tuple[str, list[str] | None, bool, int]] = [
+        ("default", None, cookies_file is not None, 0),
+    ]
+    if is_youtube:
+        attempts.append(("tv,web_embedded", ["tv", "web_embedded"], cookies_file is not None, 1))
+        attempts.append(("android,ios", ["android", "ios"], False, 1))
+
+    info: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    try:
+        if cookies_file is not None:
+            tmp_cookies = _prepare_writable_cookies(cookies_file, job_dir)
+
+        for idx, (label, player_clients, use_cookies, sleep_req) in enumerate(attempts):
+            ydl_opts: dict[str, Any] = {
+                "format": format_selector,
+                "merge_output_format": "mp4",
+                "outtmpl": str(job_dir / "source.%(ext)s"),
+                "noplaylist": True,
+                "quiet": False,
+                "no_warnings": True,
+                "retries": 3,
+                "fragment_retries": 3,
+            }
+            if sleep_req > 0:
+                ydl_opts["sleep_interval_requests"] = sleep_req
+            if player_clients is not None:
+                ydl_opts["extractor_args"] = {
+                    "youtube": {"player_client": player_clients}
+                }
+            if use_cookies and tmp_cookies is not None and tmp_cookies.is_file():
+                ydl_opts["cookiefile"] = str(tmp_cookies)
+            if ffmpeg_exe:
+                ydl_opts["ffmpeg_location"] = str(Path(ffmpeg_exe).parent)
+
+            try:
+                if idx > 0:
+                    print(
+                        f"  [RETRY] Retrying yt-dlp with player_client={label} "
+                        f"(cookies={'on' if use_cookies else 'off'}, sleep_requests={sleep_req}s)..."
+                    )
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                break
+            except Exception as exc:
+                last_error = exc
+                should_retry = (
+                    idx + 1 < len(attempts)
+                    and is_youtube
+                    and _is_bot_check_error(exc)
+                )
+                if not should_retry:
+                    break
+    finally:
+        if tmp_cookies is not None and tmp_cookies.exists():
+            tmp_cookies.unlink(missing_ok=True)
+
+    if info is None:
+        if last_error is not None and _is_bot_check_error(last_error):
+            raise RuntimeError(
+                f"YouTube blocked datacenter IP after all fallback clients "
+                f"({last_error}).\n"
+                "Fix options:\n"
+                "  1. Export browser cookies as Netscape cookies.txt, upload it to a "
+                "PRIVATE Kaggle dataset, and set COOKIES_PATH in Cell 1 "
+                "(e.g. '/kaggle/input/yt-cookies/cookies.txt').\n"
+                "  2. Download the video locally, upload it to a Kaggle dataset, "
+                "and set LOCAL_VIDEO_PATH instead of VIDEO_URL."
+            ) from last_error
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError(f"yt-dlp failed to fetch metadata for {url}")
 
     title = str(info.get("title") or "Untitled Video")
     channel_name = info.get("uploader") or info.get("channel") or None
