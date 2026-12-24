@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 PlatformName = Literal["youtube", "instagram", "facebook"]
 PlatformStatus = Literal["PENDING", "SKIPPED", "PUBLISHED", "FAILED"]
+MAX_UPLOAD_SIZE_MB = 48.0
 
 PLATFORM_COLUMN_MAP: dict[PlatformName, tuple[str, str]] = {
     "youtube": ("yt_status", "yt_video_id"),
@@ -113,11 +114,45 @@ class SupabaseBridge:
         encoded = _encode_storage_path(storage_path)
         return f"{self.supabase_url}/storage/v1/object/public/{self.bucket}/{encoded}"
 
-    def upload_clip_video(self, local_path: Path, storage_path: str) -> str:
-        """Stream-upload a rendered MP4 clip to Supabase Storage and return its public URL."""
+    def upload_clip_video(
+        self,
+        local_path: Path,
+        storage_path: str,
+        max_size_mb: float = MAX_UPLOAD_SIZE_MB,
+    ) -> str:
+        """Upload a rendered MP4 clip (enforcing <=48 MB cap) to Supabase Storage."""
         resolved = local_path.resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"Rendered video file not found: {resolved}")
+
+        size_mb = resolved.stat().st_size / (1024 * 1024)
+        if size_mb > max_size_mb:
+            logger.warning(
+                "Clip %s is %.2f MB (> %.0f MB Supabase limit); attempting compression...",
+                resolved.name,
+                size_mb,
+                max_size_mb,
+            )
+            try:
+                from core.ingest import probe_video_metadata
+                from core.renderer import compress_mp4_to_target_size
+
+                meta = probe_video_metadata(resolved)
+                compress_mp4_to_target_size(
+                    mp4_path=resolved,
+                    duration_sec=float(meta["duration_sec"]),
+                    target_mb=38.0,
+                )
+                size_mb = resolved.stat().st_size / (1024 * 1024)
+                print(f"  [COMPRESS] {resolved.name} compressed to {size_mb:.2f} MB before upload.")
+            except Exception as exc:
+                logger.error("Auto-compression failed for %s: %s", resolved.name, exc)
+
+        if size_mb > max_size_mb:
+            raise ValueError(
+                f"Clip {resolved.name} is {size_mb:.2f} MB, exceeding Supabase "
+                f"{max_size_mb:.0f} MB upload limit."
+            )
 
         clean_path = storage_path.strip().lstrip("/")
         encoded_path = _encode_storage_path(clean_path)
@@ -135,7 +170,7 @@ class SupabaseBridge:
                 ),
                 content=data,
             )
-            self._raise_for_status(resp, f"storage upload ({clean_path})")
+            self._raise_for_status(resp, f"storage upload ({clean_path}, {size_mb:.2f} MB)")
 
         return self.build_public_url(clean_path)
 
@@ -281,7 +316,8 @@ class SupabaseBridge:
         plans_by_id = {clip.clip_id: clip for clip in manifest.clips}
 
         enqueued: list[QueueRecord] = []
-        for idx, item in enumerate(report_data.get("clips", [])):
+        errors: list[str] = []
+        for item in report_data.get("clips", []):
             clip_id = str(item["clip_id"])
             local_mp4 = Path(str(item["output_path"]))
             plan = plans_by_id.get(clip_id)
@@ -289,18 +325,33 @@ class SupabaseBridge:
                 logger.warning("Skipping %s: clip_id not found in manifest.", clip_id)
                 continue
 
-            storage_path = f"jobs/{job_id}/{local_mp4.name}"
-            public_url = self.upload_clip_video(local_mp4, storage_path)
-            scheduled_at = start_slot + timedelta(hours=idx * step_hours)
-            record = self.enqueue_clip(
-                plan=plan,
-                source_url=manifest.source_url,
-                storage_path=storage_path,
-                public_video_url=public_url,
-                scheduled_at=scheduled_at,
-            )
-            enqueued.append(record)
+            try:
+                storage_path = f"jobs/{job_id}/{local_mp4.name}"
+                public_url = self.upload_clip_video(local_mp4, storage_path)
+                scheduled_at = start_slot + timedelta(hours=len(enqueued) * step_hours)
+                record = self.enqueue_clip(
+                    plan=plan,
+                    source_url=manifest.source_url,
+                    storage_path=storage_path,
+                    public_video_url=public_url,
+                    scheduled_at=scheduled_at,
+                )
+                enqueued.append(record)
+                print(
+                    f"  [UPLOADED] {local_mp4.name} "
+                    f"({local_mp4.stat().st_size / (1024 * 1024):.2f} MB) -> "
+                    f"scheduled {scheduled_at.isoformat()}"
+                )
+            except Exception as exc:
+                err_msg = f"{local_mp4.name}: {exc}"
+                errors.append(err_msg)
+                logger.error("Failed to upload/enqueue %s: %s", local_mp4.name, exc)
+                print(f"  [WARN] Failed to upload/enqueue {err_msg}; continuing batch...")
 
+        if errors and not enqueued:
+            raise RuntimeError(
+                "All clip uploads failed (0 enqueued): " + "; ".join(errors)
+            )
         return enqueued
 
     def fetch_due_clips(self, limit: int = 5, max_retries: int = 3) -> list[QueueRecord]:

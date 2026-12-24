@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,10 @@ from core.transcribe import TranscriptResult
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT_DURATION_SEC = 118.0
+DEFAULT_MAX_CLIP_SIZE_MB = 44.0
+HARD_MAX_CLIP_SIZE_MB = 45.0
+REENCODE_TARGET_MB = 38.0
+TARGET_AUDIO_BITRATE_KBPS = 128
 _NVENC_CACHE: bool | None = None
 
 
@@ -106,15 +111,96 @@ def _has_custom_fonts(fonts_dir: Path | None) -> bool:
     )
 
 
-def _encoder_args(encoder: str, fps: int) -> list[str]:
+def compute_max_video_bitrate_kbps(
+    duration_sec: float,
+    target_mb: float = DEFAULT_MAX_CLIP_SIZE_MB,
+    audio_kbps: int = TARGET_AUDIO_BITRATE_KBPS,
+) -> int:
+    """Compute adaptive max video bitrate (kbps) keeping MP4 safely under Supabase 50 MB cap."""
+    safe_dur = max(1.0, float(duration_sec))
+    return min(4200, max(1200, int((target_mb * 8192.0 / safe_dur) - audio_kbps - 180)))
+
+
+def compress_mp4_to_target_size(
+    mp4_path: Path,
+    duration_sec: float,
+    target_mb: float = REENCODE_TARGET_MB,
+    audio_kbps: int = TARGET_AUDIO_BITRATE_KBPS,
+) -> int:
+    """Run one fast FFmpeg re-encode pass targeting ``target_mb`` and overwrite atomically."""
+    resolved = mp4_path.resolve()
+    ffmpeg_exe = find_ffmpeg_binary()
+    safe_dur = max(1.0, float(duration_sec))
+    target_video_kbps = max(
+        600,
+        int((target_mb * 8192.0 / safe_dur) - audio_kbps - 120),
+    )
+    tmp_reenc = resolved.with_suffix(".reenc.tmp.mp4")
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        str(resolved),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-b:v",
+        f"{target_video_kbps}k",
+        "-maxrate",
+        f"{target_video_kbps}k",
+        "-bufsize",
+        f"{target_video_kbps * 2}k",
+        "-profile:v",
+        "high",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        f"{audio_kbps}k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        str(tmp_reenc),
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0 or not tmp_reenc.is_file() or tmp_reenc.stat().st_size == 0:
+        if tmp_reenc.exists():
+            tmp_reenc.unlink(missing_ok=True)
+        stderr_tail = (proc.stderr or "").strip()[-500:]
+        raise RuntimeError(
+            f"FFmpeg size-cap re-encode failed (exit {proc.returncode}): {stderr_tail}"
+        )
+    tmp_reenc.replace(resolved)
+    return resolved.stat().st_size
+
+
+def _encoder_args(encoder: str, fps: int, max_video_kbps: int) -> list[str]:
+    bufsize_kbps = max_video_kbps * 2
     if encoder == "h264_nvenc":
         return [
             "-c:v",
             "h264_nvenc",
             "-preset",
             "p4",
+            "-rc",
+            "vbr",
             "-cq",
-            "21",
+            "26",
+            "-maxrate",
+            f"{max_video_kbps}k",
+            "-bufsize",
+            f"{bufsize_kbps}k",
             "-profile:v",
             "high",
             "-pix_fmt",
@@ -128,7 +214,11 @@ def _encoder_args(encoder: str, fps: int) -> list[str]:
         "-preset",
         "veryfast",
         "-crf",
-        "21",
+        "24",
+        "-maxrate",
+        f"{max_video_kbps}k",
+        "-bufsize",
+        f"{bufsize_kbps}k",
         "-profile:v",
         "high",
         "-pix_fmt",
@@ -198,6 +288,7 @@ def render_transformative_clip(
     source_width: int | None = None,
     source_height: int | None = None,
     duration_override_sec: float | None = None,
+    max_clip_size_mb: float | None = None,
 ) -> RenderedClip:
     """Compose and encode a monetization-safe 1080x1920 H.264/AAC MP4 short."""
     src_resolved = source_video_path.resolve()
@@ -217,6 +308,13 @@ def render_transformative_clip(
         else (clip_plan.end_sec - clip_plan.start_sec)
     )
     clip_dur = min(MAX_OUTPUT_DURATION_SEC, max(0.5, round(raw_dur, 3)))
+    env_max_mb = os.getenv("MAX_CLIP_SIZE_MB", "").strip()
+    target_size_mb = (
+        float(max_clip_size_mb)
+        if max_clip_size_mb is not None
+        else (float(env_max_mb) if env_max_mb else DEFAULT_MAX_CLIP_SIZE_MB)
+    )
+    max_video_kbps = compute_max_video_bitrate_kbps(clip_dur, target_mb=target_size_mb)
 
     reframe_filter = build_reframe_filter(
         keyframes=keyframes,
@@ -279,11 +377,11 @@ def render_transformative_clip(
                 "[vout]",
                 "-map",
                 f"{audio_input_idx}:a",
-                *_encoder_args(encoder, config.fps),
+                *_encoder_args(encoder, config.fps, max_video_kbps),
                 "-c:a",
                 "aac",
                 "-b:a",
-                "192k",
+                f"{TARGET_AUDIO_BITRATE_KBPS}k",
                 "-ar",
                 "48000",
                 "-ac",
@@ -315,11 +413,31 @@ def render_transformative_clip(
         filter_script_path.unlink(missing_ok=True)
 
     tmp_out.replace(output_resolved)
+    final_bytes = output_resolved.stat().st_size
+    final_mb = final_bytes / (1024 * 1024)
+    if final_mb > HARD_MAX_CLIP_SIZE_MB:
+        print(
+            f"  [WARN] {output_resolved.name} is {final_mb:.2f} MB (> {HARD_MAX_CLIP_SIZE_MB:.0f} MB cap); "
+            f"re-encoding to ~{REENCODE_TARGET_MB:.0f} MB..."
+        )
+        final_bytes = compress_mp4_to_target_size(
+            mp4_path=output_resolved,
+            duration_sec=clip_dur,
+            target_mb=REENCODE_TARGET_MB,
+            audio_kbps=TARGET_AUDIO_BITRATE_KBPS,
+        )
+        final_mb = final_bytes / (1024 * 1024)
+
+    print(
+        f"  [RENDERED] {output_resolved.name} | {clip_dur:.1f}s | {final_mb:.2f} MB | "
+        f"encoder={encoder_used} | maxrate={max_video_kbps}k"
+    )
+
     result_kwargs = dict(
         clip_id=clip_plan.clip_id,
         output_path=output_resolved,
         duration_sec=clip_dur,
-        file_size_bytes=output_resolved.stat().st_size,
+        file_size_bytes=final_bytes,
         encoder_used=encoder_used,
         broll_count=len(valid_broll),
         sfx_count=len(clip_plan.sfx_cues),
@@ -442,6 +560,7 @@ def render_job_clips(
                 "output_path": str(r.output_path),
                 "duration_sec": r.duration_sec,
                 "file_size_bytes": r.file_size_bytes,
+                "file_size_mb": round(r.file_size_bytes / (1024 * 1024), 2),
                 "encoder_used": r.encoder_used,
                 "broll_count": r.broll_count,
                 "sfx_count": r.sfx_count,
