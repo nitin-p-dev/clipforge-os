@@ -19,7 +19,22 @@ logger = logging.getLogger(__name__)
 
 PlatformName = Literal["youtube", "instagram", "facebook"]
 PlatformStatus = Literal["PENDING", "SKIPPED", "PUBLISHED", "FAILED"]
+SourceVideoStatus = Literal["QUEUED", "ACTIVE", "EXHAUSTED", "FAILED"]
 MAX_UPLOAD_SIZE_MB = 48.0
+
+
+class SourceVideoRecord(BaseModel):
+    """Row representation mirroring public.source_videos in schema_v2_autonomous.sql."""
+
+    id: int
+    youtube_url: str
+    title: Optional[str] = None
+    status: SourceVideoStatus = "QUEUED"
+    used_ranges: list[list[float]] = Field(default_factory=list)
+    total_clips_generated: int = Field(default=0, ge=0)
+    last_error: Optional[str] = None
+    last_processed_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
 
 PLATFORM_COLUMN_MAP: dict[PlatformName, tuple[str, str]] = {
     "youtube": ("yt_status", "yt_video_id"),
@@ -501,3 +516,268 @@ class SupabaseBridge:
                 params={"id": f"eq.{clip_id}"},
             )
             self._raise_for_status(resp, f"delete clip row ({clip_id})")
+
+    # ------------------------------------------------------------------
+    # v2 Autonomous Factory: source_videos (strict FIFO) & system_state
+    # ------------------------------------------------------------------
+
+    def count_pending_queue_clips(self) -> int:
+        """Count clips_queue rows with >=1 PENDING enabled platform."""
+        enabled = self.settings.enabled_platforms()
+        if enabled:
+            or_clauses = [f"{PLATFORM_COLUMN_MAP[p][0]}.eq.PENDING" for p in enabled]  # type: ignore[index]
+        else:
+            or_clauses = ["ig_status.eq.PENDING", "yt_status.eq.PENDING", "fb_status.eq.PENDING"]
+
+        url = f"{self.supabase_url}/rest/v1/clips_queue"
+        params = {
+            "select": "id",
+            "or": f"({','.join(or_clauses)})",
+        }
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(
+                url,
+                headers=self._headers({"Prefer": "count=exact", "Range": "0-0"}),
+                params=params,
+            )
+            self._raise_for_status(resp, "count pending clips")
+            content_range = resp.headers.get("content-range", "")
+            if "/" in content_range:
+                total_str = content_range.split("/")[-1].strip()
+                if total_str.isdigit():
+                    return int(total_str)
+            return len(resp.json())
+
+    def get_source_video_by_url(self, youtube_url: str) -> Optional[SourceVideoRecord]:
+        url = f"{self.supabase_url}/rest/v1/source_videos"
+        params = {"select": "*", "youtube_url": f"eq.{youtube_url.strip()}", "limit": "1"}
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(url, headers=self._headers(), params=params)
+            self._raise_for_status(resp, "lookup source_video by URL")
+            rows = resp.json()
+        return SourceVideoRecord.model_validate(rows[0]) if rows else None
+
+    def get_active_or_queued_source_videos(self) -> list[SourceVideoRecord]:
+        url = f"{self.supabase_url}/rest/v1/source_videos"
+        params = {
+            "select": "*",
+            "status": "in.(ACTIVE,QUEUED)",
+            "order": "id.asc",
+        }
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(url, headers=self._headers(), params=params)
+            self._raise_for_status(resp, "list active/queued source_videos")
+            rows = resp.json()
+        return [SourceVideoRecord.model_validate(r) for r in rows]
+
+    def get_fifo_position(self, source_id: int) -> int:
+        """Return 1-based FIFO position among currently QUEUED videos."""
+        url = f"{self.supabase_url}/rest/v1/source_videos"
+        params = {
+            "select": "id",
+            "status": "eq.QUEUED",
+            "id": f"lte.{source_id}",
+        }
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(
+                url,
+                headers=self._headers({"Prefer": "count=exact", "Range": "0-0"}),
+                params=params,
+            )
+            self._raise_for_status(resp, "compute FIFO position")
+            content_range = resp.headers.get("content-range", "")
+            if "/" in content_range:
+                total_str = content_range.split("/")[-1].strip()
+                if total_str.isdigit():
+                    return int(total_str)
+            return max(1, len(resp.json()))
+
+    def enqueue_source_video(
+        self,
+        youtube_url: str,
+        title: Optional[str] = None,
+    ) -> tuple[SourceVideoRecord, bool, int]:
+        """Insert a URL into source_videos as QUEUED (strict FIFO, never alters ACTIVE).
+
+        Returns ``(record, created_bool, queue_position)``.
+        """
+        clean_url = youtube_url.strip()
+        existing = self.get_source_video_by_url(clean_url)
+        if existing is not None:
+            pos = self.get_fifo_position(existing.id) if existing.status == "QUEUED" else 0
+            return existing, False, pos
+
+        url = f"{self.supabase_url}/rest/v1/source_videos"
+        payload: dict[str, Any] = {
+            "youtube_url": clean_url,
+            "status": "QUEUED",
+            "used_ranges": [],
+            "total_clips_generated": 0,
+        }
+        if title:
+            payload["title"] = title[:300]
+
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(
+                url,
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "Prefer": "return=representation",
+                    }
+                ),
+                json=payload,
+            )
+            self._raise_for_status(resp, "insert source_videos row")
+            record = SourceVideoRecord.model_validate(resp.json()[0])
+        return record, True, self.get_fifo_position(record.id)
+
+    def select_next_fifo_source_video(self) -> Optional[SourceVideoRecord]:
+        """Strict FIFO selection: return ACTIVE (oldest id), else promote oldest QUEUED."""
+        url = f"{self.supabase_url}/rest/v1/source_videos"
+        with httpx.Client(timeout=20.0) as client:
+            # 1. Always finish an existing ACTIVE video first.
+            act_resp = client.get(
+                url,
+                headers=self._headers(),
+                params={"select": "*", "status": "eq.ACTIVE", "order": "id.asc", "limit": "1"},
+            )
+            self._raise_for_status(act_resp, "query ACTIVE source_video")
+            act_rows = act_resp.json()
+            if act_rows:
+                return SourceVideoRecord.model_validate(act_rows[0])
+
+            # 2. Promote oldest QUEUED video to ACTIVE.
+            q_resp = client.get(
+                url,
+                headers=self._headers(),
+                params={"select": "*", "status": "eq.QUEUED", "order": "id.asc", "limit": "1"},
+            )
+            self._raise_for_status(q_resp, "query oldest QUEUED source_video")
+            q_rows = q_resp.json()
+            if not q_rows:
+                return None
+
+            candidate = SourceVideoRecord.model_validate(q_rows[0])
+            patch_resp = client.patch(
+                url,
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "Prefer": "return=representation",
+                    }
+                ),
+                params={"id": f"eq.{candidate.id}"},
+                json={
+                    "status": "ACTIVE",
+                    "last_processed_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            self._raise_for_status(patch_resp, f"activate source_video {candidate.id}")
+            return SourceVideoRecord.model_validate(patch_resp.json()[0])
+
+    def update_source_video_progress(
+        self,
+        source_id: int,
+        used_ranges: Optional[list[list[float]]] = None,
+        total_clips_generated: Optional[int] = None,
+        status: Optional[SourceVideoStatus] = None,
+        title: Optional[str] = None,
+        last_error: Optional[str] = None,
+    ) -> SourceVideoRecord:
+        """Update exhaustion memory, clip count, status, title, or error for source_videos."""
+        patch: dict[str, Any] = {
+            "last_processed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if used_ranges is not None:
+            patch["used_ranges"] = used_ranges
+        if total_clips_generated is not None:
+            patch["total_clips_generated"] = int(total_clips_generated)
+        if status is not None:
+            patch["status"] = status
+        if title:
+            patch["title"] = title[:300]
+        if last_error is not None:
+            patch["last_error"] = _redact(last_error, self._service_key)[:2000]
+
+        url = f"{self.supabase_url}/rest/v1/source_videos"
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.patch(
+                url,
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "Prefer": "return=representation",
+                    }
+                ),
+                params={"id": f"eq.{source_id}"},
+                json=patch,
+            )
+            self._raise_for_status(resp, f"update source_video {source_id}")
+            return SourceVideoRecord.model_validate(resp.json()[0])
+
+    def get_system_state(self, key: str) -> Optional[dict[str, Any]]:
+        url = f"{self.supabase_url}/rest/v1/system_state"
+        params = {"select": "value,updated_at", "key": f"eq.{key}", "limit": "1"}
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(url, headers=self._headers(), params=params)
+            self._raise_for_status(resp, f"get system_state ({key})")
+            rows = resp.json()
+        if not rows:
+            return None
+        val = rows[0].get("value")
+        return val if isinstance(val, dict) else {"value": val}
+
+    def set_system_state(self, key: str, value: dict[str, Any]) -> None:
+        url = f"{self.supabase_url}/rest/v1/system_state"
+        payload = {
+            "key": key,
+            "value": value,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(
+                url,
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "Prefer": "resolution=merge-duplicates",
+                    }
+                ),
+                params={"on_conflict": "key"},
+                json=payload,
+            )
+            self._raise_for_status(resp, f"set system_state ({key})")
+
+    def is_kaggle_lock_active(self, stale_minutes: int = 90) -> bool:
+        """Return True if kaggle_run_lock is set and younger than ``stale_minutes``."""
+        state = self.get_system_state("kaggle_run_lock")
+        if not state or not state.get("locked"):
+            return False
+        started_raw = state.get("started_at")
+        if not started_raw:
+            return False
+        try:
+            started_dt = _parse_iso_dt(started_raw)
+        except Exception:
+            return False
+        age = datetime.now(timezone.utc) - started_dt
+        return age < timedelta(minutes=stale_minutes)
+
+    def set_kaggle_run_lock(self, meta: Optional[dict[str, Any]] = None) -> None:
+        payload: dict[str, Any] = {
+            "locked": True,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if meta:
+            payload.update(meta)
+        self.set_system_state("kaggle_run_lock", payload)
+
+    def clear_kaggle_run_lock(self) -> None:
+        self.set_system_state(
+            "kaggle_run_lock",
+            {
+                "locked": False,
+                "cleared_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )

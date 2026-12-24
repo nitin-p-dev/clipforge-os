@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -12,9 +13,10 @@ from rich.console import Console
 from rich.table import Table
 
 from core.config import Settings, get_settings, is_configured_value
-from core.director import generate_clip_manifest
+from core.director import direct_clips_with_exhaustion, generate_clip_manifest
 from core.ingest import ingest_source
 from core.models import ClipManifest, TransformConfig
+from core.notifier import send_alert
 from core.renderer import render_job_clips
 from core.transcribe import transcribe_audio
 from publisher.supabase_bridge import SupabaseBridge
@@ -53,6 +55,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Path to a local MP4/MKV/MOV source video file.",
+    )
+    source_group.add_argument(
+        "--auto-source",
+        action="store_true",
+        help="Autonomous FIFO mode: pull ACTIVE or oldest QUEUED URL from Supabase source_videos.",
     )
     parser.add_argument(
         "--max-clips",
@@ -341,6 +348,213 @@ def _run_live_pipeline(
     return 0
 
 
+def _run_auto_source_pipeline(
+    console: Console,
+    settings: Settings,
+    max_clips: int,
+    interval_hours: int,
+    cookies_path: Path | None,
+    stop_after: str | None,
+) -> int:
+    """Strict FIFO autonomous mode: exhaustion memory, max 1 switch/run, alerts, lock cleanup."""
+    if not is_configured_value(settings.supabase_url) or not is_configured_value(
+        settings.supabase_service_key
+    ):
+        console.print(
+            "[ERROR] SUPABASE_URL and SUPABASE_SERVICE_KEY are required for --auto-source.",
+            style="bold red",
+        )
+        return 1
+
+    bridge = SupabaseBridge(settings)
+    max_switches = 1
+    switches_used = 0
+    active_source = None
+
+    try:
+        while True:
+            active_source = bridge.select_next_fifo_source_video()
+            if active_source is None:
+                msg = "No ACTIVE or QUEUED source videos found in source_videos."
+                console.print(f"[yellow]{msg}[/yellow]")
+                send_alert("No Source Videos Left", msg, level="WARN", settings=settings)
+                return 0
+
+            console.print(
+                f"[bold cyan][AUTO-SOURCE][/bold cyan] id={active_source.id} | "
+                f"status={active_source.status} | used_ranges={len(active_source.used_ranges)} | "
+                f"url={active_source.youtube_url}"
+            )
+            settings.paths.ensure_runtime_dirs()
+            effective_cookies = cookies_path if cookies_path is not None else settings.yt_cookies_path
+
+            # 1. Ingest
+            ingested = ingest_source(
+                source=active_source.youtube_url,
+                work_root=settings.paths.work_dir,
+                cookies_path=effective_cookies,
+            )
+            console.print(
+                f"  Job ID: {ingested.job_id} | Title: {ingested.title} | "
+                f"{ingested.width}x{ingested.height} @ {ingested.fps}fps | "
+                f"{ingested.duration_sec:.1f}s"
+            )
+            if stop_after == "ingest":
+                return 0
+
+            # 2. Transcribe
+            transcript_cache = ingested.job_dir / "transcript.json"
+            transcript = transcribe_audio(
+                audio_path=ingested.audio_path,
+                model_size=settings.whisper_model,
+                cache_path=transcript_cache,
+            )
+            console.print(
+                f"  Language: {transcript.language} | Segments: {len(transcript.segments)} | "
+                f"Words: {len(transcript.words)}"
+            )
+            if stop_after == "transcribe":
+                return 0
+
+            # 3. Director with exhaustion memory (excluded_ranges)
+            selected_clips, is_exhausted = direct_clips_with_exhaustion(
+                transcript=transcript,
+                source_title=ingested.title,
+                source_duration_sec=ingested.duration_sec,
+                max_clips=max_clips,
+                excluded_ranges=active_source.used_ranges,
+                api_key=settings.gemini_api_key,
+                model_name=settings.gemini_model,
+            )
+
+            if not selected_clips:
+                bridge.update_source_video_progress(
+                    source_id=active_source.id,
+                    status="EXHAUSTED",
+                    title=ingested.title,
+                )
+                send_alert(
+                    "Source Video Exhausted",
+                    f"Video id={active_source.id} ({ingested.title}) has no more unused viral clips. "
+                    "Marked EXHAUSTED.",
+                    level="INFO",
+                    settings=settings,
+                )
+                console.print(
+                    f"[yellow]Video id={active_source.id} exhausted (0 new clips).[/yellow]"
+                )
+                if switches_used < max_switches:
+                    remaining = bridge.get_active_or_queued_source_videos()
+                    if any(s.status == "QUEUED" for s in remaining):
+                        switches_used += 1
+                        console.print(
+                            "[cyan]Promoting next oldest QUEUED video in the same run...[/cyan]"
+                        )
+                        continue
+                return 0
+
+            transform_cfg = TransformConfig(
+                watermark_text=settings.channel_watermark_text,
+                allow_synthetic_bgm=settings.allow_synthetic_bgm,
+            )
+            manifest = ClipManifest(
+                source_url=ingested.source_url,
+                source_title=ingested.title,
+                source_duration_sec=round(ingested.duration_sec, 3),
+                channel_name=ingested.channel_name,
+                transform_config=transform_cfg,
+                clips=selected_clips,
+            )
+            manifest_path = ingested.job_dir / "clip_manifest.json"
+            manifest_path.write_text(
+                json.dumps(manifest.model_dump(mode="json"), indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            _print_manifest_table(
+                console=console,
+                manifest=manifest,
+                interval_hours=interval_hours,
+                title=f"Generated Clips ({ingested.job_id})",
+            )
+            if stop_after == "director":
+                return 0
+
+            # 4. Render
+            rendered_clips, report_path = render_job_clips(
+                job_id=ingested.job_id,
+                source_video_path=ingested.video_path,
+                source_audio_path=ingested.audio_path,
+                source_width=ingested.width,
+                source_height=ingested.height,
+                transcript=transcript,
+                manifest=manifest,
+                work_root=settings.paths.work_dir,
+                output_root=settings.paths.output_dir,
+                bgm_dir=settings.paths.bgm_dir,
+                sfx_dir=settings.paths.sfx_dir,
+                fonts_dir=settings.paths.fonts_dir,
+                pixabay_api_key=settings.pixabay_api_key,
+                pexels_api_key=settings.pexels_api_key,
+            )
+            if stop_after == "render":
+                return 0
+
+            # 5. Enqueue rendered clips to Supabase
+            enqueued_rows = bridge.enqueue_rendered_clips(
+                manifest=manifest,
+                render_report=report_path,
+                interval_hours=interval_hours,
+            )
+            new_ranges = [
+                [round(c.start_sec, 2), round(c.end_sec, 2)] for c in manifest.clips
+            ]
+            merged_ranges = list(active_source.used_ranges) + new_ranges
+            next_status = "EXHAUSTED" if is_exhausted else "ACTIVE"
+            total_gen = active_source.total_clips_generated + len(enqueued_rows)
+            bridge.update_source_video_progress(
+                source_id=active_source.id,
+                used_ranges=merged_ranges,
+                total_clips_generated=total_gen,
+                status=next_status,
+                title=ingested.title,
+            )
+            send_alert(
+                "Autonomous Batch Published to Queue",
+                f"Video: {ingested.title} (id={active_source.id})\n"
+                f"New clips enqueued: {len(enqueued_rows)}\n"
+                f"Total clips from video: {total_gen}\n"
+                f"Video status: {next_status}",
+                level="INFO",
+                settings=settings,
+            )
+            console.print(
+                f"[green]Auto-source complete: {len(enqueued_rows)} clip(s) queued, "
+                f"video status={next_status}.[/green]"
+            )
+            return 0
+    except Exception as exc:
+        if active_source is not None:
+            try:
+                bridge.update_source_video_progress(
+                    source_id=active_source.id,
+                    last_error=str(exc),
+                )
+            except Exception:
+                pass
+        send_alert(
+            "ClipForge-OS Auto-Source Run Failed",
+            f"Source: {active_source.youtube_url if active_source else 'unknown'}\nError: {exc}",
+            level="ERROR",
+            settings=settings,
+        )
+        raise
+    finally:
+        try:
+            bridge.clear_kaggle_run_lock()
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     console = _make_console()
     args = _build_parser().parse_args(argv)
@@ -352,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     interval_hours = (
         args.interval_hours
         if args.interval_hours is not None
-        else settings.default_post_interval_hours
+        else (settings.post_interval_hours or settings.default_post_interval_hours)
     )
     if interval_hours < 1:
         console.print("[ERROR] --interval-hours must be >= 1.", style="bold red")
@@ -360,7 +574,9 @@ def main(argv: list[str] | None = None) -> int:
 
     source_arg: str | Path | None = args.url if args.url else args.file
     if args.dry_run:
-        source_label = str(source_arg) if source_arg is not None else None
+        source_label = "AUTO (FIFO source_videos)" if args.auto_source else (
+            str(source_arg) if source_arg is not None else None
+        )
         return _run_dry_run(
             console=console,
             settings=settings,
@@ -369,9 +585,23 @@ def main(argv: list[str] | None = None) -> int:
             interval_hours=interval_hours,
         )
 
+    if args.auto_source:
+        try:
+            return _run_auto_source_pipeline(
+                console=console,
+                settings=settings,
+                max_clips=args.max_clips,
+                interval_hours=interval_hours,
+                cookies_path=args.cookies,
+                stop_after=args.stop_after,
+            )
+        except Exception as exc:
+            console.print(f"[ERROR] Auto-source pipeline failed: {exc}", style="bold red")
+            return 1
+
     if source_arg is None:
         console.print(
-            "[ERROR] Provide either --url or --file (unless --dry-run is specified).",
+            "[ERROR] Provide --url, --file, or --auto-source (unless --dry-run is specified).",
             style="bold red",
         )
         return 2

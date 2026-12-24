@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   autopost:
-    name: Publish Due Clips
+    name: Publish Due Clips & Autonomous Controller
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -42,7 +42,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-publisher.txt
 
-      - name: Run scheduled multi-platform publisher
+      - name: Publish due clips
+        id: publish_due_clips
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
@@ -58,6 +59,7 @@ jobs:
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           DEFAULT_POST_INTERVAL_HOURS: ${{ secrets.DEFAULT_POST_INTERVAL_HOURS || '4' }}
+          POST_INTERVAL_HOURS: ${{ secrets.POST_INTERVAL_HOURS || '2' }}
           MAX_DAILY_POSTS_PER_PLATFORM: ${{ secrets.MAX_DAILY_POSTS_PER_PLATFORM || '4' }}
         run: |
           MAX_PER_RUN="${{ inputs.max_per_run || '1' }}"
@@ -65,4 +67,42 @@ jobs:
             python -m publisher.scheduler_worker --dry-run --max-per-run "$MAX_PER_RUN"
           else
             python -m publisher.scheduler_worker --max-per-run "$MAX_PER_RUN"
+          fi
+
+      - name: Alert on publisher failure
+        if: failure() && steps.publish_due_clips.outcome == 'failure'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ALERT_EMAIL_FROM: ${{ secrets.ALERT_EMAIL_FROM }}
+          ALERT_EMAIL_APP_PASSWORD: ${{ secrets.ALERT_EMAIL_APP_PASSWORD }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+        run: |
+          python -c "from core.notifier import send_alert; send_alert('GitHub Actions Publisher Failed', 'publish_due_clips step failed in ClipForge-OS AutoPost. Check workflow logs.', level='ERROR')"
+
+      - name: Run autonomous controller (Telegram intake & Kaggle auto-trigger)
+        if: always()
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          SUPABASE_BUCKET: ${{ secrets.SUPABASE_BUCKET || 'clips' }}
+          ENABLE_INSTAGRAM: ${{ secrets.ENABLE_INSTAGRAM || 'true' }}
+          ENABLE_YOUTUBE: ${{ secrets.ENABLE_YOUTUBE || 'false' }}
+          ENABLE_FACEBOOK: ${{ secrets.ENABLE_FACEBOOK || 'false' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ALERT_EMAIL_FROM: ${{ secrets.ALERT_EMAIL_FROM }}
+          ALERT_EMAIL_APP_PASSWORD: ${{ secrets.ALERT_EMAIL_APP_PASSWORD }}
+          ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KAGGLE_KERNEL_ID: ${{ secrets.KAGGLE_KERNEL_ID || 'itsonetieal/notebookcea612d7e9' }}
+          LOW_QUEUE_THRESHOLD: ${{ secrets.LOW_QUEUE_THRESHOLD || '2' }}
+          POST_INTERVAL_HOURS: ${{ secrets.POST_INTERVAL_HOURS || '2' }}
+          DEFAULT_POST_INTERVAL_HOURS: ${{ secrets.DEFAULT_POST_INTERVAL_HOURS || '4' }}
+        run: |
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            python scripts/autonomous_controller.py --dry-run
+          else
+            python scripts/autonomous_controller.py
           fi

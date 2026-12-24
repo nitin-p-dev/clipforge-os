@@ -132,6 +132,18 @@ class Settings(BaseModel):
     max_clip_size_mb: int = Field(default=44, ge=10, le=50)
     allow_synthetic_bgm: bool = Field(default=False)
 
+    # v2 Autonomous Factory (Notifications, Telegram Intake & Kaggle Auto-Trigger)
+    telegram_bot_token: Optional[str] = Field(default=None)
+    telegram_chat_id: Optional[str] = Field(default=None)
+    alert_email_from: Optional[str] = Field(default=None)
+    alert_email_app_password: Optional[str] = Field(default=None)
+    alert_email_to: Optional[str] = Field(default=None)
+    kaggle_username: Optional[str] = Field(default=None)
+    kaggle_key: Optional[str] = Field(default=None)
+    kaggle_kernel_id: str = Field(default="itsonetieal/notebookcea612d7e9", min_length=3, max_length=120)
+    low_queue_threshold: int = Field(default=2, ge=0, le=50)
+    post_interval_hours: Optional[int] = Field(default=None, ge=1, le=168)
+
     # Filesystem Context
     paths: ProjectPaths = Field(default_factory=ProjectPaths.discover)
     env_file_loaded: Optional[Path] = Field(default=None)
@@ -196,6 +208,21 @@ class Settings(BaseModel):
             ),
             max_clip_size_mb=_parse_int(os.getenv("MAX_CLIP_SIZE_MB"), 44),
             allow_synthetic_bgm=_parse_bool(os.getenv("ALLOW_SYNTHETIC_BGM"), False),
+            telegram_bot_token=_clean_env_str(os.getenv("TELEGRAM_BOT_TOKEN")),
+            telegram_chat_id=_clean_env_str(os.getenv("TELEGRAM_CHAT_ID")),
+            alert_email_from=_clean_env_str(os.getenv("ALERT_EMAIL_FROM")),
+            alert_email_app_password=_clean_env_str(os.getenv("ALERT_EMAIL_APP_PASSWORD")),
+            alert_email_to=_clean_env_str(os.getenv("ALERT_EMAIL_TO")),
+            kaggle_username=_clean_env_str(os.getenv("KAGGLE_USERNAME")),
+            kaggle_key=_clean_env_str(os.getenv("KAGGLE_KEY")),
+            kaggle_kernel_id=_clean_env_str(os.getenv("KAGGLE_KERNEL_ID"))
+            or "itsonetieal/notebookcea612d7e9",
+            low_queue_threshold=_parse_int(os.getenv("LOW_QUEUE_THRESHOLD"), 2),
+            post_interval_hours=(
+                _parse_int(os.getenv("POST_INTERVAL_HOURS"), 2)
+                if _clean_env_str(os.getenv("POST_INTERVAL_HOURS"))
+                else None
+            ),
             paths=paths,
             env_file_loaded=loaded_path,
         )

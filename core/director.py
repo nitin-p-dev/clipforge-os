@@ -152,7 +152,14 @@ class _GeminiClipCandidate(BaseModel):
 
 
 class _GeminiDirectorResponse(BaseModel):
-    clips: list[_GeminiClipCandidate]
+    exhausted: bool = Field(
+        default=False,
+        description=(
+            "Set true ONLY if no strong unused non-overlapping moments remain "
+            "outside excluded_ranges."
+        ),
+    )
+    clips: list[_GeminiClipCandidate] = Field(default_factory=list)
 
 
 _DIRECTOR_SYSTEM_PROMPT = """You are ClipForge-OS v2 Viral Director, an elite short-form editor specializing in Hindi, Hinglish, and English comedy, stand-up, roasting, and high-retention podcast clips (Instagram Reels, YouTube Shorts, Facebook Reels).
@@ -664,17 +671,72 @@ def _call_gemini_structured(
     raise RuntimeError("Gemini director failed before issuing a request.")
 
 
+def filter_overlapping_excluded_ranges(
+    candidates: list[ClipPlan],
+    excluded_ranges: Optional[list[list[float]]],
+    max_overlap_sec: float = 5.0,
+    max_overlap_ratio: float = 0.15,
+) -> list[ClipPlan]:
+    """Hard post-filter rejecting any clip overlapping excluded_ranges by >5s or >15%."""
+    if not excluded_ranges:
+        return list(candidates)
+
+    parsed_ranges: list[tuple[float, float]] = []
+    for rng in excluded_ranges:
+        if len(rng) >= 2:
+            lo, hi = float(rng[0]), float(rng[1])
+            if hi > lo:
+                parsed_ranges.append((lo, hi))
+    if not parsed_ranges:
+        return list(candidates)
+
+    kept: list[ClipPlan] = []
+    for clip in candidates:
+        clip_dur = max(0.001, clip.end_sec - clip.start_sec)
+        rejected = False
+        for ex_start, ex_end in parsed_ranges:
+            overlap = min(clip.end_sec, ex_end) - max(clip.start_sec, ex_start)
+            if overlap > 0.0:
+                if overlap > max_overlap_sec or (overlap / clip_dur) > max_overlap_ratio:
+                    rejected = True
+                    break
+        if not rejected:
+            kept.append(clip)
+    return kept
+
+
+def _format_excluded_ranges_prompt(excluded_ranges: Optional[list[list[float]]]) -> str:
+    if not excluded_ranges:
+        return ""
+    valid = [f"[{float(r[0]):.1f}s - {float(r[1]):.1f}s]" for r in excluded_ranges if len(r) >= 2]
+    if not valid:
+        return ""
+    return (
+        "ALREADY USED / EXCLUDED RANGES (STRICTLY DO NOT REUSE OR OVERLAP THESE WINDOWS):\n"
+        + ", ".join(valid)
+        + "\nIf NO strong new unused arcs remain outside these windows, return "
+        '{"exhausted": true, "clips": []}.\n\n'
+    )
+
+
 def _parse_and_validate_chunk_response(
     raw_text: str,
     chunk_words: list[WordTimestamp],
     source_duration_sec: float,
     min_clip_sec: float,
-) -> list[ClipPlan]:
+) -> tuple[list[ClipPlan], bool]:
     cleaned = _strip_json_fences(raw_text)
     payload = json.loads(cleaned)
-    raw_clips = payload.get("clips") if isinstance(payload, dict) else None
-    if not isinstance(raw_clips, list) or not raw_clips:
-        raise ValueError("Gemini JSON must contain a non-empty 'clips' list.")
+    if not isinstance(payload, dict):
+        raise ValueError("Gemini JSON root must be an object.")
+    exhausted_flag = bool(payload.get("exhausted", False))
+    raw_clips = payload.get("clips")
+    if not isinstance(raw_clips, list):
+        raise ValueError("Gemini JSON must contain a 'clips' list.")
+    if not raw_clips:
+        if exhausted_flag:
+            return [], True
+        raise ValueError("Gemini JSON returned empty 'clips' without exhausted=true.")
 
     validated: list[ClipPlan] = []
     errors: list[str] = []
@@ -693,8 +755,10 @@ def _parse_and_validate_chunk_response(
             errors.append(f"clips[{idx - 1}]: {exc}")
 
     if not validated:
+        if exhausted_flag:
+            return [], True
         raise ValueError("No valid clips passed schema validation: " + "; ".join(errors))
-    return validated
+    return validated, exhausted_flag
 
 
 def _request_chunk_candidates(
@@ -706,12 +770,21 @@ def _request_chunk_candidates(
     target_candidates: int,
     min_clip_sec: float,
     language: str,
-) -> list[ClipPlan]:
+    excluded_ranges: Optional[list[list[float]]] = None,
+) -> tuple[list[ClipPlan], bool]:
     """Call Gemini for one chunk with 1 automatic JSON repair/retry pass."""
     chunk_span = chunk.end_sec - chunk.start_sec
     chunk_words: list[WordTimestamp] = []
     for seg in chunk.segments:
         chunk_words.extend(seg.words)
+
+    # Filter excluded ranges relevant to this chunk window for clarity
+    chunk_excluded = [
+        r
+        for r in (excluded_ranges or [])
+        if len(r) >= 2 and float(r[1]) > chunk.start_sec and float(r[0]) < chunk.end_sec
+    ]
+    excluded_block = _format_excluded_ranges_prompt(chunk_excluded)
 
     prompt = (
         f"Source video title: {source_title}\n"
@@ -719,6 +792,7 @@ def _request_chunk_candidates(
         f"Total video duration: {source_duration_sec:.2f}s\n"
         f"Analyzing chunk #{chunk.index + 1}: {chunk.start_sec:.2f}s to "
         f"{chunk.end_sec:.2f}s ({chunk_span:.1f}s)\n\n"
+        f"{excluded_block}"
         f"Select up to {target_candidates} best non-overlapping complete-arc viral clips "
         f"(Hook -> Setup -> Punchline/Full Answer -> Reaction) within this window "
         f"(each strictly {int(min_clip_sec)}-{int(MAX_CLIP_DURATION_SEC)}s).\n"
@@ -741,10 +815,10 @@ def _request_chunk_candidates(
             "Your previous JSON output failed strict schema validation.\n"
             f"Validation error: {first_err}\n\n"
             f"Rules reminder:\n"
-            f"- Return JSON object with key 'clips' containing 1-{target_candidates} clips.\n"
+            f"- Return JSON object with keys 'exhausted' (bool) and 'clips' (list).\n"
             f"- Each clip duration MUST be strictly {min_clip_sec:.0f}-{MAX_CLIP_DURATION_SEC:.0f}s.\n"
             f"- Each hook_title MUST have AT MOST {MAX_HOOK_WORDS} words.\n"
-            f"- All broll_cuts must be non-overlapping English Pixabay queries (2.0-3.5s each).\n"
+            f"- All broll_cuts must be non-overlapping English Pixabay queries (2.0-3.0s each).\n"
             f"- All sfx_cues timestamp_offset must be < clip duration.\n\n"
             f"Previous invalid output:\n{raw_text[:6000]}\n\n"
             "Return ONLY corrected valid JSON."
@@ -762,26 +836,20 @@ def _request_chunk_candidates(
         )
 
 
-def generate_clip_manifest(
+def direct_clips_with_exhaustion(
     transcript: TranscriptResult,
-    source_url: str,
     source_title: str,
     source_duration_sec: float,
     max_clips: int = 5,
-    transform_config: Optional[TransformConfig] = None,
+    excluded_ranges: Optional[list[list[float]]] = None,
     api_key: Optional[str] = None,
     model_name: Optional[str] = None,
-    channel_name: Optional[str] = None,
-    output_path: Optional[Path] = None,
-) -> ClipManifest:
-    """Analyze transcript via Gemini (chunked for long videos) and save ClipManifest."""
+) -> tuple[list[ClipPlan], bool]:
+    """Select unused high-retention clips and return ``(clips, is_exhausted)``."""
     if max_clips < 1:
         raise ValueError("max_clips must be >= 1.")
     if source_duration_sec < MIN_CLIP_DURATION_SEC:
-        raise ValueError(
-            f"Source video duration ({source_duration_sec:.1f}s) is shorter than "
-            f"the minimum allowed clip duration ({MIN_CLIP_DURATION_SEC:.0f}s)."
-        )
+        return [], True
 
     resolved_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
     if not is_configured_value(resolved_key):
@@ -800,7 +868,7 @@ def generate_clip_manifest(
 
     chunks = chunk_transcript(transcript)
     if not chunks:
-        raise ValueError("Transcript contains no spoken segments to direct.")
+        return [], True
 
     from google import genai
 
@@ -811,11 +879,16 @@ def generate_clip_manifest(
 
     all_candidates: list[ClipPlan] = []
     chunk_errors: list[str] = []
+    any_exhausted_flag = False
+    chunks_run = 0
+    exhausted_chunks = 0
+
     for chunk in chunks:
         if (chunk.end_sec - chunk.start_sec) < min_clip_sec:
             continue
+        chunks_run += 1
         try:
-            chunk_clips = _request_chunk_candidates(
+            chunk_clips, chunk_exhausted = _request_chunk_candidates(
                 client=client,
                 model_name=resolved_model,
                 chunk=chunk,
@@ -824,18 +897,69 @@ def generate_clip_manifest(
                 target_candidates=candidates_per_chunk,
                 min_clip_sec=min_clip_sec,
                 language=transcript.language,
+                excluded_ranges=excluded_ranges,
             )
+            if chunk_exhausted:
+                exhausted_chunks += 1
+                any_exhausted_flag = True
             all_candidates.extend(chunk_clips)
         except Exception as exc:
             chunk_errors.append(f"chunk[{chunk.index}]: {exc}")
 
-    if not all_candidates:
+    if not all_candidates and chunk_errors and not any_exhausted_flag:
         raise RuntimeError(
             "Gemini director failed to produce any valid clips: "
-            + "; ".join(chunk_errors or ["no eligible chunks"])
+            + "; ".join(chunk_errors)
         )
 
-    selected_clips = deduplicate_and_rank_clips(all_candidates, max_clips=max_clips)
+    # Hard Python post-filter rejecting any overlap >5s or >15% with excluded_ranges
+    unused_candidates = filter_overlapping_excluded_ranges(
+        all_candidates,
+        excluded_ranges=excluded_ranges,
+    )
+    selected_clips = deduplicate_and_rank_clips(unused_candidates, max_clips=max_clips)
+
+    all_chunks_flagged = chunks_run > 0 and exhausted_chunks >= chunks_run
+    is_exhausted = (len(selected_clips) == 0) or all_chunks_flagged or (
+        any_exhausted_flag and len(selected_clips) < max_clips
+    )
+    return selected_clips, is_exhausted
+
+
+def generate_clip_manifest(
+    transcript: TranscriptResult,
+    source_url: str,
+    source_title: str,
+    source_duration_sec: float,
+    max_clips: int = 5,
+    transform_config: Optional[TransformConfig] = None,
+    api_key: Optional[str] = None,
+    model_name: Optional[str] = None,
+    channel_name: Optional[str] = None,
+    output_path: Optional[Path] = None,
+    excluded_ranges: Optional[list[list[float]]] = None,
+) -> ClipManifest:
+    """Analyze transcript via Gemini (chunked for long videos) and save ClipManifest."""
+    if source_duration_sec < MIN_CLIP_DURATION_SEC:
+        raise ValueError(
+            f"Source video duration ({source_duration_sec:.1f}s) is shorter than "
+            f"the minimum allowed clip duration ({MIN_CLIP_DURATION_SEC:.0f}s)."
+        )
+
+    selected_clips, _is_exhausted = direct_clips_with_exhaustion(
+        transcript=transcript,
+        source_title=source_title,
+        source_duration_sec=source_duration_sec,
+        max_clips=max_clips,
+        excluded_ranges=excluded_ranges,
+        api_key=api_key,
+        model_name=model_name,
+    )
+    if not selected_clips:
+        raise RuntimeError(
+            "Source video exhausted: no new unused clips remain outside excluded_ranges."
+        )
+
     manifest = ClipManifest(
         source_url=source_url,
         source_title=source_title,

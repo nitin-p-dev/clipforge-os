@@ -89,6 +89,8 @@ def test_workflow_config_secret_parity() -> None:
         "PEXELS_API_KEY",
         "CHANNEL_BRAND_NAME",
         "CHANNEL_WATERMARK_TEXT",
+        "MAX_CLIP_SIZE_MB",
+        "ALLOW_SYNTHETIC_BGM",
     }
     expected_publisher_vars = config_env_vars - worker_only_vars
     missing_in_workflow = sorted(expected_publisher_vars - wf_secrets)
