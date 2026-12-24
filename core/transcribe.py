@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import tempfile
+import wave
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+
+from core.ingest import find_ffmpeg_binary
 
 
 class WordTimestamp(BaseModel):
@@ -158,6 +164,79 @@ def save_transcript_cache(transcript: TranscriptResult, cache_path: Path) -> Pat
     return resolved
 
 
+def _decode_pcm16_wav(wav_path: Path) -> tuple[np.ndarray, int]:
+    """Read an uncompressed PCM WAV into a mono float32 array normalized to [-1, 1]."""
+    with wave.open(str(wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sample_rate = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw_frames = wf.readframes(n_frames)
+
+    if sampwidth != 2:
+        raise wave.Error(f"Unsupported sample width {sampwidth} bytes; expected 16-bit PCM.")
+    if not raw_frames:
+        return np.empty(0, dtype=np.float32), sample_rate
+
+    samples = np.frombuffer(raw_frames, dtype="<i2").astype(np.float32) / 32768.0
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1)
+    return np.ascontiguousarray(np.clip(samples, -1.0, 1.0), dtype=np.float32), sample_rate
+
+
+def load_wav_as_float32(audio_path: Path, target_sample_rate: int = 16000) -> np.ndarray:
+    """Load audio into a 1D float32 array in [-1.0, 1.0], bypassing PyAV completely.
+
+    Reads 16kHz mono PCM16 WAV directly via stdlib ``wave`` + ``numpy``. If the
+    input sample rate, format, or sample width differs, transparently resamples
+    via FFmpeg to a temporary 16kHz mono PCM16 WAV first.
+    """
+    resolved = audio_path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Audio file not found: {resolved}")
+
+    try:
+        audio_array, sample_rate = _decode_pcm16_wav(resolved)
+        if sample_rate == target_sample_rate and audio_array.size > 0:
+            return audio_array
+    except wave.Error:
+        pass
+
+    ffmpeg_exe = find_ffmpeg_binary()
+    with tempfile.TemporaryDirectory(prefix="clipforge_wav_") as tmp_dir:
+        resampled_wav = Path(tmp_dir) / "resampled_16k.wav"
+        proc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-i",
+                str(resolved),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(target_sample_rate),
+                "-c:a",
+                "pcm_s16le",
+                str(resampled_wav),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0 or not resampled_wav.is_file():
+            stderr_tail = (proc.stderr or "").strip()[-400:]
+            raise RuntimeError(
+                f"FFmpeg WAV resampling failed (exit {proc.returncode}): {stderr_tail}"
+            )
+        audio_array, _sr = _decode_pcm16_wav(resampled_wav)
+
+    if audio_array.size == 0:
+        raise ValueError(f"Loaded empty audio waveform from: {resolved}")
+    return audio_array
+
+
 def transcribe_audio(
     audio_path: Path,
     model_size: Optional[str] = None,
@@ -201,13 +280,16 @@ def transcribe_audio(
         compute_type=compute_type,
     )
 
+    audio_array = load_wav_as_float32(audio_resolved, target_sample_rate=16000)
+
     model = WhisperModel(
         resolved_model,
         device=resolved_device,
         compute_type=resolved_compute,
     )
+    # Pass raw 16kHz mono float32 waveform directly to bypass older PyAV metadata_errors bugs.
     segments_iter, info = model.transcribe(
-        str(audio_resolved),
+        audio_array,
         language=language,
         word_timestamps=True,
         vad_filter=True,

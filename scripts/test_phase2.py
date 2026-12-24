@@ -26,6 +26,7 @@ from core.transcribe import (  # noqa: E402
     TranscriptResult,
     TranscriptSegment,
     WordTimestamp,
+    load_wav_as_float32,
     save_transcript_cache,
     transcribe_audio,
 )
@@ -65,7 +66,7 @@ def test_imports_and_requirements() -> None:
     import run_pipeline  # noqa: F401
 
     req_text = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
-    for pkg in ("google-genai", "faster-whisper", "yt-dlp", "pydantic", "rich"):
+    for pkg in ("google-genai", "faster-whisper", "yt-dlp", "av>=12.0.0", "pydantic", "rich"):
         assert pkg in req_text, f"Missing '{pkg}' in requirements.txt"
 
     # Verify deterministic job_id works for both URLs and local paths
@@ -265,6 +266,52 @@ def test_cache_and_ffmpeg_space_paths() -> None:
             print("[PASS] Transcript cache verified (ffmpeg not on PATH; skipped WAV test).")
 
 
+def test_wav_to_float32_loader() -> None:
+    import wave
+
+    import numpy as np
+
+    with tempfile.TemporaryDirectory() as tmp:
+        space_dir = Path(tmp) / "clipforge wav test"
+        space_dir.mkdir(parents=True, exist_ok=True)
+        mono_wav = space_dir / "mono 16k.wav"
+
+        sr = 16000
+        t = np.linspace(0.0, 1.0, sr, endpoint=False)
+        tone = (np.sin(2.0 * np.pi * 440.0 * t) * 0.5 * 32767.0).astype("<i2")
+        with wave.open(str(mono_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(tone.tobytes())
+
+        arr = load_wav_as_float32(mono_wav, target_sample_rate=16000)
+        assert arr.ndim == 1 and arr.dtype == np.float32
+        assert arr.shape[0] == 16000
+        assert float(arr.min()) >= -1.0 and float(arr.max()) <= 1.0
+        assert float(np.sqrt(np.mean(arr ** 2))) > 0.3
+
+        # Also test stereo 44.1kHz WAV transparent FFmpeg resampling fallback
+        if shutil.which("ffmpeg"):
+            stereo_wav = space_dir / "stereo 44k.wav"
+            sr2 = 44100
+            t2 = np.linspace(0.0, 1.0, sr2, endpoint=False)
+            tone2 = (np.sin(2.0 * np.pi * 440.0 * t2) * 0.4 * 32767.0).astype("<i2")
+            stereo_pcm = np.stack([tone2, tone2], axis=1)
+            with wave.open(str(stereo_wav), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(sr2)
+                wf.writeframes(stereo_pcm.tobytes())
+
+            arr2 = load_wav_as_float32(stereo_wav, target_sample_rate=16000)
+            assert arr2.ndim == 1 and arr2.dtype == np.float32
+            assert 15900 <= arr2.shape[0] <= 16100
+            assert float(arr2.min()) >= -1.0 and float(arr2.max()) <= 1.0
+
+    print("[PASS] WAV-to-float32 NumPy loader verified (direct 16k mono + 44.1k stereo resample).")
+
+
 def test_live_gemini_director() -> None:
     settings = get_settings(reload=True)
     if not is_configured_value(settings.gemini_api_key):
@@ -347,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     test_word_boundary_snapping()
     test_long_transcript_chunking_and_dedup()
     test_cache_and_ffmpeg_space_paths()
+    test_wav_to_float32_loader()
     if args.live_gemini:
         test_live_gemini_director()
     else:
