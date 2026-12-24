@@ -10,6 +10,11 @@ on:
         required: false
         default: false
         type: boolean
+      max_per_run:
+        description: "Maximum due clips to process in this run"
+        required: false
+        default: "1"
+        type: string
 
 concurrency:
   group: clipforge-autopost
@@ -55,8 +60,9 @@ jobs:
           DEFAULT_POST_INTERVAL_HOURS: ${{ secrets.DEFAULT_POST_INTERVAL_HOURS || '4' }}
           MAX_DAILY_POSTS_PER_PLATFORM: ${{ secrets.MAX_DAILY_POSTS_PER_PLATFORM || '4' }}
         run: |
+          MAX_PER_RUN="${{ inputs.max_per_run || '1' }}"
           if [ "${{ inputs.dry_run }}" = "true" ]; then
-            python -m publisher.scheduler_worker --dry-run
+            python -m publisher.scheduler_worker --dry-run --max-per-run "$MAX_PER_RUN"
           else
-            python -m publisher.scheduler_worker
+            python -m publisher.scheduler_worker --max-per-run "$MAX_PER_RUN"
           fi

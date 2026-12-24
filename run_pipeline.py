@@ -17,6 +17,7 @@ from core.ingest import ingest_source
 from core.models import ClipManifest, TransformConfig
 from core.renderer import render_job_clips
 from core.transcribe import transcribe_audio
+from publisher.supabase_bridge import SupabaseBridge
 
 STAGES = ("ingest", "transcribe", "director", "render", "publish")
 
@@ -294,10 +295,46 @@ def _run_live_pipeline(
         console.print("[green]Stopped cleanly after render.[/green]")
         return 0
 
+    # Stage 5: Upload to Supabase Storage & Enqueue into clips_queue
+    if not is_configured_value(settings.supabase_url) or not is_configured_value(
+        settings.supabase_service_key
+    ):
+        console.print(
+            "[ERROR] SUPABASE_URL and SUPABASE_SERVICE_KEY must be configured to enqueue clips.",
+            style="bold red",
+        )
+        return 1
+
     console.print(
-        "[yellow]Phase 3 complete (rendered MP4s + render_report.json). "
-        "Supabase upload & multi-platform auto-publishing (Phase 4) are not wired yet.[/yellow]"
+        f"[bold cyan][5/5 Publish Queue][/bold cyan] Uploading {len(rendered_clips)} clip(s) "
+        f"to Supabase bucket '{settings.supabase_bucket}' and scheduling..."
     )
+    bridge = SupabaseBridge(settings)
+    enqueued_rows = bridge.enqueue_rendered_clips(
+        manifest=manifest,
+        render_report=report_path,
+        interval_hours=interval_hours,
+    )
+    queue_table = Table(title=f"Enqueued in clips_queue ({ingested.job_id})", box=_table_box())
+    queue_table.add_column("#", justify="right", style="cyan")
+    queue_table.add_column("Row ID")
+    queue_table.add_column("Title", style="bold")
+    queue_table.add_column("IG")
+    queue_table.add_column("YT")
+    queue_table.add_column("FB")
+    queue_table.add_column("Scheduled (UTC)")
+    for idx, row in enumerate(enqueued_rows, start=1):
+        queue_table.add_row(
+            str(idx),
+            row.id[:8],
+            row.title,
+            row.ig_status,
+            row.yt_status,
+            row.fb_status,
+            row.scheduled_at.strftime("%Y-%m-%d %H:%M"),
+        )
+    console.print(queue_table)
+    console.print("[green]Pipeline complete! GitHub Actions cron will auto-publish due clips.[/green]")
     return 0
 
 

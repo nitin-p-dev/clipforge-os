@@ -1,18 +1,30 @@
-"""Phase 4 Supabase Storage & PostgreSQL queue bridge for clips_queue."""
+"""Phase 4 Supabase Storage & PostgREST queue bridge for public.clips_queue."""
 
 from __future__ import annotations
 
-from datetime import datetime
+import json
+import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
+from urllib.parse import quote
 
+import httpx
 from pydantic import BaseModel, Field
 
-from core.config import Settings
-from core.models import ClipPlan
+from core.config import Settings, is_configured_value
+from core.models import ClipManifest, ClipPlan
+
+logger = logging.getLogger(__name__)
 
 PlatformName = Literal["youtube", "instagram", "facebook"]
 PlatformStatus = Literal["PENDING", "SKIPPED", "PUBLISHED", "FAILED"]
+
+PLATFORM_COLUMN_MAP: dict[PlatformName, tuple[str, str]] = {
+    "youtube": ("yt_status", "yt_video_id"),
+    "instagram": ("ig_status", "ig_media_id"),
+    "facebook": ("fb_status", "fb_video_id"),
+}
 
 
 class QueueRecord(BaseModel):
@@ -40,33 +52,184 @@ class QueueRecord(BaseModel):
     published_at: Optional[datetime] = None
 
 
-class SupabaseBridge:
-    """Client wrapper managing clip storage uploads and multi-platform queue state."""
+def _redact(text: str, secret: str) -> str:
+    clean = text.strip().replace("\n", " ")[:300]
+    if secret and secret in clean:
+        clean = clean.replace(secret, "[REDACTED]")
+    return clean
 
-    def __init__(self, settings: Settings) -> None:
+
+def _parse_iso_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    raw = str(value).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _encode_storage_path(storage_path: str) -> str:
+    cleaned = storage_path.strip().lstrip("/")
+    return "/".join(quote(part, safe="") for part in cleaned.split("/"))
+
+
+class SupabaseBridge:
+    """Official Supabase REST & Storage client managing uploads and multi-platform queues."""
+
+    def __init__(self, settings: Settings, timeout_sec: float = 120.0) -> None:
         self.settings = settings
         self.bucket = settings.supabase_bucket
-        self._client: Any = None
+        self.timeout_sec = timeout_sec
 
-    def _get_client(self) -> Any:
-        """Lazily initialize the Supabase service-role client.
+        if not is_configured_value(settings.supabase_url) or not is_configured_value(
+            settings.supabase_service_key
+        ):
+            raise ValueError(
+                "SUPABASE_URL and SUPABASE_SERVICE_KEY must be configured (not placeholders)."
+            )
+        assert settings.supabase_url is not None and settings.supabase_service_key is not None
+        self.supabase_url = settings.supabase_url.rstrip("/")
+        self._service_key = settings.supabase_service_key
 
-        Phase 4 implementation details:
-        - Instantiates ``supabase.create_client(supabase_url, supabase_service_key)``.
-        - Validates both ``SUPABASE_URL`` and ``SUPABASE_SERVICE_KEY`` are populated.
-        """
-        raise NotImplementedError("Implemented in Phase 4")
+    def _headers(self, extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+        headers = {
+            "apikey": self._service_key,
+            "Authorization": f"Bearer {self._service_key}",
+        }
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _raise_for_status(self, resp: httpx.Response, context: str) -> None:
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"Supabase {context} failed (HTTP {resp.status_code}): "
+                f"{_redact(resp.text, self._service_key)}"
+            )
+
+    def build_public_url(self, storage_path: str) -> str:
+        """Return the public HTTPS URL for an object in the configured bucket."""
+        encoded = _encode_storage_path(storage_path)
+        return f"{self.supabase_url}/storage/v1/object/public/{self.bucket}/{encoded}"
 
     def upload_clip_video(self, local_path: Path, storage_path: str) -> str:
-        """Upload a rendered MP4 clip to the public Supabase ``clips`` bucket.
+        """Stream-upload a rendered MP4 clip to Supabase Storage and return its public URL."""
+        resolved = local_path.resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Rendered video file not found: {resolved}")
 
-        Phase 4 implementation details:
-        - Reads ``local_path`` via ``pathlib.Path.read_bytes()`` and uploads with
-          ``content-type: video/mp4`` and ``upsert: true``.
-        - Resolves and returns the public HTTPS URL required by Instagram Reels
-          and Facebook Reels Graph API pull-based ingestion.
-        """
-        raise NotImplementedError("Implemented in Phase 4")
+        clean_path = storage_path.strip().lstrip("/")
+        encoded_path = _encode_storage_path(clean_path)
+        upload_url = f"{self.supabase_url}/storage/v1/object/{self.bucket}/{encoded_path}"
+
+        data = resolved.read_bytes()
+        with httpx.Client(timeout=self.timeout_sec) as client:
+            resp = client.post(
+                upload_url,
+                headers=self._headers(
+                    {
+                        "Content-Type": "video/mp4",
+                        "x-upsert": "true",
+                    }
+                ),
+                content=data,
+            )
+            self._raise_for_status(resp, f"storage upload ({clean_path})")
+
+        return self.build_public_url(clean_path)
+
+    def object_exists(self, storage_path: str) -> bool:
+        """Check origin Supabase Storage directly (bypassing public CDN cache)."""
+        clean_path = storage_path.strip().lstrip("/")
+        if "/" in clean_path:
+            prefix, target_name = clean_path.rsplit("/", 1)
+        else:
+            prefix, target_name = "", clean_path
+
+        list_url = f"{self.supabase_url}/storage/v1/object/list/{self.bucket}"
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(
+                list_url,
+                headers=self._headers({"Content-Type": "application/json"}),
+                json={"prefix": prefix, "search": target_name, "limit": 20},
+            )
+            self._raise_for_status(resp, f"storage list ({clean_path})")
+            items = resp.json()
+        return any(str(item.get("name") or "") == target_name for item in items)
+
+    def delete_storage_object(self, storage_path: str) -> bool:
+        """Delete a single object from Supabase Storage; return True if removed."""
+        clean_path = storage_path.strip().lstrip("/")
+        delete_url = f"{self.supabase_url}/storage/v1/object/{self.bucket}"
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.request(
+                "DELETE",
+                delete_url,
+                headers=self._headers({"Content-Type": "application/json"}),
+                json={"prefixes": [clean_path]},
+            )
+            if resp.status_code == 404:
+                return False
+            self._raise_for_status(resp, f"storage delete ({clean_path})")
+            payload = resp.json()
+            if isinstance(payload, list):
+                return len(payload) > 0
+        return True
+
+    def _latest_pending_scheduled_at(self) -> Optional[datetime]:
+        """Return latest scheduled_at among pending queue rows so new batches stagger cleanly."""
+        query_url = f"{self.supabase_url}/rest/v1/clips_queue"
+        params = {
+            "select": "scheduled_at",
+            "or": "(yt_status.eq.PENDING,ig_status.eq.PENDING,fb_status.eq.PENDING)",
+            "order": "scheduled_at.desc",
+            "limit": "1",
+        }
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(query_url, headers=self._headers(), params=params)
+            self._raise_for_status(resp, "query latest scheduled_at")
+            rows = resp.json()
+        if rows and rows[0].get("scheduled_at"):
+            return _parse_iso_dt(rows[0]["scheduled_at"])
+        return None
+
+    def compute_next_schedule_start(self, interval_hours: int) -> datetime:
+        """Start from latest pending scheduled_at + interval, or NOW() + 5 minutes."""
+        now_plus_5 = datetime.now(timezone.utc) + timedelta(minutes=5)
+        latest = self._latest_pending_scheduled_at()
+        if latest is None:
+            return now_plus_5
+        candidate = latest + timedelta(hours=max(1, interval_hours))
+        return candidate if candidate > now_plus_5 else now_plus_5
+
+    def _initial_platform_statuses(self) -> dict[str, PlatformStatus]:
+        return {
+            "ig_status": "PENDING" if self.settings.enable_instagram else "SKIPPED",
+            "yt_status": "PENDING" if self.settings.enable_youtube else "SKIPPED",
+            "fb_status": "PENDING" if self.settings.enable_facebook else "SKIPPED",
+        }
+
+    def insert_queue_row(self, payload: dict[str, Any]) -> QueueRecord:
+        """Insert or upsert a clips_queue row (upserting on storage_path for idempotency)."""
+        insert_url = f"{self.supabase_url}/rest/v1/clips_queue"
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(
+                insert_url,
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "Prefer": "return=representation,resolution=merge-duplicates",
+                    }
+                ),
+                params={"on_conflict": "storage_path"},
+                json=payload,
+            )
+            self._raise_for_status(resp, "insert clips_queue row")
+            rows = resp.json()
+        if not rows:
+            raise RuntimeError("Supabase insert returned no row representation.")
+        return QueueRecord.model_validate(rows[0])
 
     def enqueue_clip(
         self,
@@ -76,38 +239,168 @@ class SupabaseBridge:
         public_video_url: str,
         scheduled_at: datetime,
     ) -> QueueRecord:
-        """Insert a rendered clip into ``public.clips_queue`` with staggered timing.
+        """Insert one rendered clip row into public.clips_queue using .env platform toggles."""
+        statuses = self._initial_platform_statuses()
+        payload: dict[str, Any] = {
+            "source_url": source_url,
+            "title": plan.hook_title,
+            "caption": plan.caption_text,
+            "hashtags": plan.hashtags,
+            "virality_score": int(plan.virality_score),
+            "duration_sec": round(float(plan.duration_sec or (plan.end_sec - plan.start_sec)), 2),
+            "storage_path": storage_path.strip().lstrip("/"),
+            "public_video_url": public_video_url,
+            "scheduled_at": scheduled_at.astimezone(timezone.utc).isoformat(),
+            **statuses,
+            "retry_count": 0,
+        }
+        return self.insert_queue_row(payload)
 
-        Phase 4 implementation details:
-        - Sets ``yt_status``, ``ig_status``, and ``fb_status`` to ``'PENDING'`` for
-          platforms enabled in ``self.settings`` and ``'SKIPPED'`` for disabled ones.
-        - Persists hook title, social caption, hashtags, virality_score, duration_sec,
-          storage_path, and public_video_url.
-        """
-        raise NotImplementedError("Implemented in Phase 4")
-
-    def fetch_due_clips(
+    def enqueue_rendered_clips(
         self,
-        platform: PlatformName,
-        limit: int = 4,
-        max_retries: int = 3,
+        manifest: ClipManifest,
+        render_report: dict[str, Any] | Path,
+        interval_hours: int | None = None,
     ) -> list[QueueRecord]:
-        """Query ``clips_queue`` for clips ready to publish on ``platform``.
+        """Upload all rendered clips from a job, stagger scheduled_at, and enqueue rows."""
+        if isinstance(render_report, Path):
+            report_data = json.loads(render_report.read_text(encoding="utf-8"))
+        else:
+            report_data = render_report
 
-        Phase 4 implementation details:
-        - Filters ``scheduled_at <= now()``, ``<platform>_status = 'PENDING'``, and
-          ``retry_count < max_retries``, ordered oldest ``scheduled_at`` first.
-        """
-        raise NotImplementedError("Implemented in Phase 4")
+        job_id = str(report_data["job_id"])
+        step_hours = max(
+            1,
+            int(
+                interval_hours
+                if interval_hours is not None
+                else self.settings.default_post_interval_hours
+            ),
+        )
+        start_slot = self.compute_next_schedule_start(step_hours)
+        plans_by_id = {clip.clip_id: clip for clip in manifest.clips}
+
+        enqueued: list[QueueRecord] = []
+        for idx, item in enumerate(report_data.get("clips", [])):
+            clip_id = str(item["clip_id"])
+            local_mp4 = Path(str(item["output_path"]))
+            plan = plans_by_id.get(clip_id)
+            if plan is None:
+                logger.warning("Skipping %s: clip_id not found in manifest.", clip_id)
+                continue
+
+            storage_path = f"jobs/{job_id}/{local_mp4.name}"
+            public_url = self.upload_clip_video(local_mp4, storage_path)
+            scheduled_at = start_slot + timedelta(hours=idx * step_hours)
+            record = self.enqueue_clip(
+                plan=plan,
+                source_url=manifest.source_url,
+                storage_path=storage_path,
+                public_video_url=public_url,
+                scheduled_at=scheduled_at,
+            )
+            enqueued.append(record)
+
+        return enqueued
+
+    def fetch_due_clips(self, limit: int = 5, max_retries: int = 3) -> list[QueueRecord]:
+        """Fetch rows due now with >=1 PENDING platform and retry_count < max_retries."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        url = f"{self.supabase_url}/rest/v1/clips_queue"
+        params = {
+            "select": "*",
+            "scheduled_at": f"lte.{now_iso}",
+            "retry_count": f"lt.{max_retries}",
+            "or": "(yt_status.eq.PENDING,ig_status.eq.PENDING,fb_status.eq.PENDING)",
+            "order": "scheduled_at.asc",
+            "limit": str(max(1, limit)),
+        }
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(url, headers=self._headers(), params=params)
+            self._raise_for_status(resp, "fetch due clips")
+            rows = resp.json()
+        return [QueueRecord.model_validate(row) for row in rows]
+
+    def fetch_clip_by_id(self, clip_id: str) -> Optional[QueueRecord]:
+        """Fetch a single clips_queue row by UUID."""
+        url = f"{self.supabase_url}/rest/v1/clips_queue"
+        params = {"select": "*", "id": f"eq.{clip_id}", "limit": "1"}
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(url, headers=self._headers(), params=params)
+            self._raise_for_status(resp, f"fetch clip {clip_id}")
+            rows = resp.json()
+        return QueueRecord.model_validate(rows[0]) if rows else None
 
     def count_published_today(self, platform: PlatformName) -> int:
-        """Count clips published today (UTC) on ``platform`` to enforce daily caps.
+        """Count clips published in the last 24 hours on ``platform`` for rate-limiting."""
+        status_col, _ = PLATFORM_COLUMN_MAP[platform]
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        url = f"{self.supabase_url}/rest/v1/clips_queue"
+        params = {
+            "select": "id",
+            status_col: "eq.PUBLISHED",
+            "published_at": f"gte.{cutoff_iso}",
+        }
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(
+                url,
+                headers=self._headers({"Prefer": "count=exact", "Range": "0-0"}),
+                params=params,
+            )
+            self._raise_for_status(resp, f"count published today ({platform})")
+            content_range = resp.headers.get("content-range", "")
+            if "/" in content_range:
+                total_str = content_range.split("/")[-1].strip()
+                if total_str.isdigit():
+                    return int(total_str)
+            return len(resp.json())
 
-        Phase 4 implementation details:
-        - Enforces ``settings.max_daily_posts_per_platform`` anti-spam limits across
-          YouTube Shorts, Instagram Reels, and Facebook Reels.
-        """
-        raise NotImplementedError("Implemented in Phase 4")
+    def update_clip_status(
+        self,
+        clip_id: str,
+        platform: PlatformName,
+        status: PlatformStatus,
+        remote_id: Optional[str] = None,
+        error_message: Optional[str] = None,
+        increment_retry: bool = False,
+    ) -> QueueRecord:
+        """Update platform status, remote media ID, retry_count, error_log, and published_at."""
+        current = self.fetch_clip_by_id(clip_id)
+        if current is None:
+            raise ValueError(f"clips_queue row not found for id={clip_id}")
+
+        status_col, id_col = PLATFORM_COLUMN_MAP[platform]
+        patch: dict[str, Any] = {status_col: status}
+        if remote_id:
+            patch[id_col] = remote_id
+        if status == "PUBLISHED":
+            patch["published_at"] = datetime.now(timezone.utc).isoformat()
+        if increment_retry:
+            patch["retry_count"] = current.retry_count + 1
+        if error_message:
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            line = f"[{stamp}][{platform}] {_redact(error_message, self._service_key)}"
+            combined = f"{current.error_log}\n{line}" if current.error_log else line
+            patch["error_log"] = combined[-4000:]
+
+        url = f"{self.supabase_url}/rest/v1/clips_queue"
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.patch(
+                url,
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "Prefer": "return=representation",
+                    }
+                ),
+                params={"id": f"eq.{clip_id}"},
+                json=patch,
+            )
+            self._raise_for_status(resp, f"update clip status ({clip_id})")
+            rows = resp.json()
+        if not rows:
+            raise RuntimeError(f"Supabase update returned no row for id={clip_id}")
+        return QueueRecord.model_validate(rows[0])
 
     def mark_platform_result(
         self,
@@ -117,25 +410,43 @@ class SupabaseBridge:
         remote_id: Optional[str] = None,
         error_message: Optional[str] = None,
     ) -> None:
-        """Update platform delivery status, remote media ID, and retry counters.
+        """Backwards-compatible Phase 1 wrapper around ``update_clip_status``."""
+        self.update_clip_status(
+            clip_id=clip_id,
+            platform=platform,
+            status=status,
+            remote_id=remote_id,
+            error_message=error_message,
+            increment_retry=(status == "FAILED"),
+        )
 
-        Phase 4 implementation details:
-        - Updates ``<platform>_status`` and ``<platform>_video_id`` / ``ig_media_id``.
-        - Increments ``retry_count`` and appends structured errors to ``error_log``
-          when ``status == 'FAILED'``.
-        - Sets ``published_at = now()`` once at least one platform succeeds.
+    def cleanup_storage_if_complete(self, clip_row: QueueRecord) -> bool:
+        """Delete the MP4 from Supabase Storage ONLY once all active platforms finish.
+
+        Deletes the object once NO non-SKIPPED platform remains ``'PENDING'``
+        (i.e. all active platforms reached ``'PUBLISHED'`` or terminal ``'FAILED'``).
         """
-        raise NotImplementedError("Implemented in Phase 4")
+        statuses = (clip_row.ig_status, clip_row.yt_status, clip_row.fb_status)
+        if any(s == "PENDING" for s in statuses):
+            return False
+        if not clip_row.storage_path:
+            return False
+        return self.delete_storage_object(clip_row.storage_path)
 
     def cleanup_completed_clip_storage(self, clip_id: str) -> bool:
-        """Delete the MP4 from Supabase Storage ONLY once all enabled platforms finish.
+        """Backwards-compatible wrapper accepting a clip UUID string."""
+        record = self.fetch_clip_by_id(clip_id)
+        if record is None:
+            return False
+        return self.cleanup_storage_if_complete(record)
 
-        Phase 4 implementation details:
-        - Fetches the row for ``clip_id`` and verifies that every enabled platform
-          (per ``self.settings``) is either ``'PUBLISHED'`` or ``'SKIPPED'``.
-        - Never deletes the file while any enabled platform remains ``'PENDING'`` or
-          eligible for retry after ``'FAILED'``.
-        - Calls ``storage.from_(self.bucket).remove([record.storage_path])`` to keep
-          within Supabase's 1GB free storage tier and returns ``True`` if removed.
-        """
-        raise NotImplementedError("Implemented in Phase 4")
+    def delete_queue_row(self, clip_id: str) -> None:
+        """Remove a row from clips_queue (used by test cleanup)."""
+        url = f"{self.supabase_url}/rest/v1/clips_queue"
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.delete(
+                url,
+                headers=self._headers(),
+                params={"id": f"eq.{clip_id}"},
+            )
+            self._raise_for_status(resp, f"delete clip row ({clip_id})")

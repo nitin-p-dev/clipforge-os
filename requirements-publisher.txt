@@ -1,9 +1,9 @@
-# Lightweight dependencies for GitHub Actions 24/7 Cron Publisher
+# Ultra-lightweight dependencies for GitHub Actions 24/7 Cron Publisher (<20s install)
+# (Supabase Storage & PostgREST use official REST APIs via httpx — zero heavy ML/CV packages)
 pydantic>=2.7.0,<3.0.0
 python-dotenv>=1.0.1
 httpx>=0.27.0
 requests>=2.31.0
-supabase>=2.6.0
 google-auth>=2.29.0
 google-auth-oauthlib>=1.2.0
 google-api-python-client>=2.130.0
