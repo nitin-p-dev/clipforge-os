@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import logging
 import os
+import site
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -14,6 +18,12 @@ import numpy as np
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from core.ingest import find_ffmpeg_binary
+
+logger = logging.getLogger(__name__)
+
+# Hold RTLD_GLOBAL handles for the process lifetime so GC never unloads CUDA libs.
+_CUDA_PRELOADED_HANDLES: list[ctypes.CDLL] = []
+_CUDA_PRELOAD_DONE = False
 
 
 class WordTimestamp(BaseModel):
@@ -103,6 +113,113 @@ class TranscriptResult(BaseModel):
                 flat.extend(segment.words)
             self.words = flat
         return self
+
+
+def _discover_cuda_lib_dirs() -> list[Path]:
+    """Locate NVIDIA CUDA 12 pip library dirs and /usr/local/cuda*/lib64 on Linux."""
+    candidates: list[Path] = []
+    site_roots: list[str] = []
+    try:
+        site_roots.extend(site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        user_site = site.getusersitepackages()
+        if isinstance(user_site, str):
+            site_roots.append(user_site)
+    except Exception:
+        pass
+
+    for root_str in site_roots:
+        nvidia_root = Path(root_str) / "nvidia"
+        if nvidia_root.is_dir():
+            for lib_dir in sorted(nvidia_root.glob("*/lib")):
+                if lib_dir.is_dir():
+                    candidates.append(lib_dir)
+
+    for pkg_name in ("nvidia.cublas", "nvidia.cudnn"):
+        try:
+            mod = __import__(pkg_name, fromlist=["__path__"])
+            for pkg_path in getattr(mod, "__path__", []):
+                lib_dir = Path(pkg_path) / "lib"
+                if lib_dir.is_dir():
+                    candidates.append(lib_dir)
+        except Exception:
+            pass
+
+    usr_local = Path("/usr/local")
+    if usr_local.is_dir():
+        for cuda_lib in sorted(usr_local.glob("cuda*/lib64")):
+            if cuda_lib.is_dir():
+                candidates.append(cuda_lib)
+
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    for p in candidates:
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(p)
+    return deduped
+
+
+def _preload_cuda_libs() -> list[str]:
+    """Preload CUDA 12 cuBLAS/cuDNN shared libs on Linux via RTLD_GLOBAL."""
+    global _CUDA_PRELOAD_DONE
+    if not sys.platform.startswith("linux") or _CUDA_PRELOAD_DONE:
+        return []
+    _CUDA_PRELOAD_DONE = True
+
+    lib_dirs = _discover_cuda_lib_dirs()
+    if lib_dirs:
+        existing = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p]
+        merged: list[str] = []
+        for entry in [str(d) for d in lib_dirs] + existing:
+            if entry not in merged:
+                merged.append(entry)
+        os.environ["LD_LIBRARY_PATH"] = ":".join(merged)
+
+    def _load_one(so_path: Path, loaded: list[str], seen_paths: set[str]) -> None:
+        key = str(so_path)
+        if key in seen_paths:
+            return
+        try:
+            handle = ctypes.CDLL(key, mode=ctypes.RTLD_GLOBAL)
+            _CUDA_PRELOADED_HANDLES.append(handle)
+            seen_paths.add(key)
+            loaded.append(so_path.name)
+        except OSError:
+            pass
+
+    loaded_names: list[str] = []
+    seen_paths: set[str] = set()
+
+    # Load strictly in dependency order: libcublasLt -> libcublas -> libcudnn*.
+    for pattern in ("libcublasLt.so.12", "libcublas.so.12"):
+        for lib_dir in lib_dirs:
+            match = lib_dir / pattern
+            if match.is_file():
+                _load_one(match, loaded_names, seen_paths)
+
+    cudnn_matches: list[Path] = []
+    for lib_dir in lib_dirs:
+        cudnn_matches.extend(sorted(p for p in lib_dir.glob("libcudnn*.so.*") if p.is_file()))
+    # Base libcudnn.so.* before specialized sub-libraries (ops/cnn/graph/etc.)
+    cudnn_matches.sort(key=lambda p: (0 if p.name.startswith("libcudnn.so") else 1, p.name))
+    for match in cudnn_matches:
+        _load_one(match, loaded_names, seen_paths)
+
+    if loaded_names:
+        logger.info("Preloaded CUDA 12 shared libs: %s", ", ".join(loaded_names))
+    return loaded_names
+
+
+def _is_cuda_runtime_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in ("libcublas", "libcudnn", "cuda", "cudnn", "cublas", "driver version")
+    )
 
 
 def detect_compute_device() -> str:
@@ -267,6 +384,8 @@ def transcribe_audio(
     if not audio_resolved.is_file():
         raise FileNotFoundError(f"Audio WAV file not found: {audio_resolved}")
 
+    _preload_cuda_libs()
+
     try:
         from faster_whisper import WhisperModel  # type: ignore[import-untyped]
     except ImportError as exc:
@@ -282,52 +401,73 @@ def transcribe_audio(
 
     audio_array = load_wav_as_float32(audio_resolved, target_sample_rate=16000)
 
-    model = WhisperModel(
-        resolved_model,
-        device=resolved_device,
-        compute_type=resolved_compute,
-    )
-    # Pass raw 16kHz mono float32 waveform directly to bypass older PyAV metadata_errors bugs.
-    segments_iter, info = model.transcribe(
-        audio_array,
-        language=language,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
-        beam_size=5,
-    )
-
-    parsed_segments: list[TranscriptSegment] = []
-    flat_words: list[WordTimestamp] = []
-
-    for idx, seg in enumerate(segments_iter):
-        seg_words: list[WordTimestamp] = []
-        raw_words = getattr(seg, "words", None) or []
-        for raw_w in raw_words:
-            token = (raw_w.word or "").strip()
-            if not token:
-                continue
-            w_start = round(max(0.0, float(raw_w.start)), 3)
-            w_end = round(max(w_start, float(raw_w.end)), 3)
-            w_prob = min(1.0, max(0.0, round(float(getattr(raw_w, "probability", 1.0)), 4)))
-            wt = WordTimestamp(word=token, start=w_start, end=w_end, probability=w_prob)
-            seg_words.append(wt)
-            flat_words.append(wt)
-
-        seg_text = (seg.text or "").strip()
-        if not seg_text and not seg_words:
-            continue
-        s_start = round(max(0.0, float(seg.start)), 3)
-        s_end = round(max(s_start, float(seg.end)), 3)
-        parsed_segments.append(
-            TranscriptSegment(
-                id=idx,
-                start=s_start,
-                end=s_end,
-                text=seg_text,
-                words=seg_words,
-            )
+    def _run_whisper(run_device: str, run_compute: str) -> tuple[list[TranscriptSegment], list[WordTimestamp], object]:
+        model = WhisperModel(
+            resolved_model,
+            device=run_device,
+            compute_type=run_compute,
         )
+        # Pass raw 16kHz mono float32 waveform directly to bypass older PyAV metadata_errors bugs.
+        segments_iter, tx_info = model.transcribe(
+            audio_array,
+            language=language,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+            beam_size=5,
+        )
+        segs_out: list[TranscriptSegment] = []
+        words_out: list[WordTimestamp] = []
+        for idx, seg in enumerate(segments_iter):
+            seg_words: list[WordTimestamp] = []
+            raw_words = getattr(seg, "words", None) or []
+            for raw_w in raw_words:
+                token = (raw_w.word or "").strip()
+                if not token:
+                    continue
+                w_start = round(max(0.0, float(raw_w.start)), 3)
+                w_end = round(max(w_start, float(raw_w.end)), 3)
+                w_prob = min(
+                    1.0,
+                    max(0.0, round(float(getattr(raw_w, "probability", 1.0)), 4)),
+                )
+                wt = WordTimestamp(word=token, start=w_start, end=w_end, probability=w_prob)
+                seg_words.append(wt)
+                words_out.append(wt)
+
+            seg_text = (seg.text or "").strip()
+            if not seg_text and not seg_words:
+                continue
+            s_start = round(max(0.0, float(seg.start)), 3)
+            s_end = round(max(s_start, float(seg.end)), 3)
+            segs_out.append(
+                TranscriptSegment(
+                    id=idx,
+                    start=s_start,
+                    end=s_end,
+                    text=seg_text,
+                    words=seg_words,
+                )
+            )
+        return segs_out, words_out, tx_info
+
+    try:
+        parsed_segments, flat_words, info = _run_whisper(resolved_device, resolved_compute)
+    except Exception as exc:
+        if resolved_device == "cuda" and _is_cuda_runtime_error(exc):
+            logger.warning(
+                "CUDA transcription failed (%s); falling back cleanly to cpu/int8.",
+                exc,
+            )
+            print(
+                f"[WARN] CUDA transcription failed ({exc}); "
+                "falling back cleanly to CPU (int8)..."
+            )
+            resolved_device = "cpu"
+            resolved_compute = "int8"
+            parsed_segments, flat_words, info = _run_whisper(resolved_device, resolved_compute)
+        else:
+            raise
 
     duration_sec = float(getattr(info, "duration", 0.0) or 0.0)
     if duration_sec <= 0.0 and parsed_segments:
