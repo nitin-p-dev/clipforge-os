@@ -130,6 +130,7 @@ class Settings(BaseModel):
     default_post_interval_hours: int = Field(default=4, ge=1, le=168)
     max_daily_posts_per_platform: int = Field(default=4, ge=1, le=50)
     max_clip_size_mb: int = Field(default=44, ge=10, le=50)
+    allow_synthetic_bgm: bool = Field(default=False)
 
     # Filesystem Context
     paths: ProjectPaths = Field(default_factory=ProjectPaths.discover)
@@ -194,6 +195,7 @@ class Settings(BaseModel):
                 os.getenv("MAX_DAILY_POSTS_PER_PLATFORM"), 4
             ),
             max_clip_size_mb=_parse_int(os.getenv("MAX_CLIP_SIZE_MB"), 44),
+            allow_synthetic_bgm=_parse_bool(os.getenv("ALLOW_SYNTHETIC_BGM"), False),
             paths=paths,
             env_file_loaded=loaded_path,
         )

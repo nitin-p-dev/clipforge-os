@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -13,6 +14,8 @@ from core.models import BGMMood, SFXCue, SFXType, TransformConfig
 logger = logging.getLogger(__name__)
 
 _AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".ogg", ".flac")
+SYNTHETIC_BGM_NAMES = frozenset({"podcast_default.wav", "synthetic_ambient.wav"})
+_NO_SYNTHETIC_DEFAULT_MOODS = frozenset({"comedy", "podcast"})
 
 
 def _list_audio_files(directory: Path) -> list[Path]:
@@ -25,33 +28,70 @@ def _list_audio_files(directory: Path) -> list[Path]:
     )
 
 
-def select_bgm_track(mood: BGMMood, bgm_dir: Path) -> Optional[Path]:
-    """Select a mood-matched BGM track from ``assets/bgm/`` with clean fallback."""
+def _is_synthetic_bgm(path: Path) -> bool:
+    return path.name.lower() in SYNTHETIC_BGM_NAMES or "synthetic" in path.stem.lower()
+
+
+def _pick_random_non_repeating(
+    candidates: list[Path],
+    exclude_paths: set[Path] | None = None,
+) -> Optional[Path]:
+    if not candidates:
+        return None
+    if exclude_paths:
+        excluded_resolved = {p.resolve() for p in exclude_paths}
+        fresh = [p for p in candidates if p.resolve() not in excluded_resolved]
+        if fresh:
+            return random.choice(fresh)
+    return random.choice(candidates)
+
+
+def select_bgm_track(
+    mood: BGMMood,
+    bgm_dir: Path,
+    allow_synthetic: bool = False,
+    exclude_paths: set[Path] | None = None,
+) -> Optional[Path]:
+    """Select a mood-matched real BGM track (randomized without consecutive repeats).
+
+    Priority:
+    1. Real audio tracks inside ``assets/bgm/<mood>/`` (excluding synthetic defaults).
+    2. Real audio tracks directly inside ``assets/bgm/`` (preferring mood stem match).
+    3. Synthetic fallback ONLY if ``allow_synthetic=True`` (or non-comedy/podcast mood).
+    """
     if not bgm_dir.is_dir():
         return None
 
-    # 1. Dedicated mood subfolder (e.g. assets/bgm/intense/)
-    mood_files = _list_audio_files(bgm_dir / mood)
-    if mood_files:
-        return mood_files[0]
-
-    # 2. Stem match inside assets/bgm/ (e.g. podcast_default.wav)
-    root_files = _list_audio_files(bgm_dir)
     mood_lower = mood.lower()
-    matched = [p for p in root_files if mood_lower in p.stem.lower()]
-    if matched:
-        return matched[0]
 
-    # 3. Any available track in assets/bgm/ (or nested subfolders)
-    if root_files:
-        return root_files[0]
+    # 1. Real tracks inside mood subfolder (e.g. assets/bgm/comedy/)
+    mood_all = _list_audio_files(bgm_dir / mood_lower)
+    mood_real = [p for p in mood_all if not _is_synthetic_bgm(p)]
+    if mood_real:
+        return _pick_random_non_repeating(mood_real, exclude_paths)
 
-    nested = sorted(
+    # 2. Real tracks directly inside assets/bgm/ (stem match preferred, then any real)
+    root_all = _list_audio_files(bgm_dir)
+    root_real = [p for p in root_all if not _is_synthetic_bgm(p)]
+    if root_real:
+        matched_real = [p for p in root_real if mood_lower in p.stem.lower()]
+        return _pick_random_non_repeating(matched_real or root_real, exclude_paths)
+
+    # 3. Synthetic starter BGM fallback (disabled by default for comedy/podcast!)
+    if not allow_synthetic and mood_lower in _NO_SYNTHETIC_DEFAULT_MOODS:
+        logger.info(
+            "Skipping synthetic BGM for '%s' clip (ALLOW_SYNTHETIC_BGM=false); "
+            "keeping clean voice + SFX.",
+            mood_lower,
+        )
+        return None
+
+    all_nested = sorted(
         p
         for p in bgm_dir.rglob("*")
         if p.is_file() and p.suffix.lower() in _AUDIO_EXTS and p.stat().st_size > 0
     )
-    return nested[0] if nested else None
+    return _pick_random_non_repeating(all_nested, exclude_paths)
 
 
 def resolve_sfx_path(sfx_type: SFXType, sfx_dir: Path) -> Optional[Path]:
@@ -89,6 +129,8 @@ def mix_clip_audio(
     sfx_dir: Path,
     config: TransformConfig,
     clip_start_sec: float = 0.0,
+    bgm_track_override: Optional[Path] = None,
+    exclude_bgm_paths: set[Path] | None = None,
 ) -> Path:
     """Mix speech (48kHz stereo), SFX cues, and sidechain-ducked BGM to -14 LUFS.
 
@@ -106,12 +148,21 @@ def mix_clip_audio(
     tmp_out = output_resolved.with_suffix(".tmp.wav")
     filter_script_path = output_resolved.with_suffix(".audio_filter.txt")
 
-    bgm_path = select_bgm_track(bgm_mood, bgm_dir)
-    if bgm_path is None:
-        logger.warning(
-            "No BGM track found in %s for mood '%s'; continuing with speech + SFX.",
-            bgm_dir,
+    bgm_path = (
+        bgm_track_override
+        if bgm_track_override is not None
+        else select_bgm_track(
             bgm_mood,
+            bgm_dir,
+            allow_synthetic=config.allow_synthetic_bgm,
+            exclude_paths=exclude_bgm_paths,
+        )
+    )
+    if bgm_path is None:
+        logger.info(
+            "No real BGM selected for mood '%s' (allow_synthetic=%s); mixing clean voice + SFX.",
+            bgm_mood,
+            config.allow_synthetic_bgm,
         )
 
     resolved_sfx: list[tuple[SFXCue, Path]] = []
@@ -164,23 +215,24 @@ def mix_clip_audio(
         filters.append(f"{voice_chain},asplit=2[voice_main][voice_sc]")
         mix_labels.append("[voice_main]")
 
-        fade_out_dur = min(1.0, max(0.25, dur * 0.15))
+        fade_in_dur = min(0.6, max(0.2, dur * 0.12))
+        fade_out_dur = min(0.6, max(0.2, dur * 0.12))
         fade_out_start = max(0.0, dur - fade_out_dur)
         thresh_lin = _db_to_linear(config.bgm_ducking_threshold_db)
         ratio = max(1.5, min(20.0, float(config.bgm_ducking_ratio)))
-        # Level-boosted sidechain keeps dialogue firmly ducking BGM ~16-18 dB
+        # Subtle punchy balance: pauses ~-16 dB, sidechain ducked smoothly to ~-24 dB during speech
         filters.append(
             f"[{bgm_input_idx}:a]aresample=48000,"
             f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
             f"volume={config.bgm_base_volume_db:.1f}dB,"
-            f"afade=t=in:st=0:d={min(0.6, dur * 0.15):.2f},"
+            f"afade=t=in:st=0:d={fade_in_dur:.2f},"
             f"afade=t=out:st={fade_out_start:.3f}:d={fade_out_dur:.2f}[bgm_pre]"
         )
         filters.append(
             f"[bgm_pre][voice_sc]sidechaincompress="
             f"threshold={thresh_lin:.5f}:ratio={ratio:.2f}:"
-            f"attack=15:release=320:level_sc=1.6:makeup=1[bgm_ducked]"
+            f"attack=15:release=320:level_sc=1.8:makeup=1[bgm_ducked]"
         )
         mix_labels.append("[bgm_ducked]")
     else:

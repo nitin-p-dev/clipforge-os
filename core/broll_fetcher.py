@@ -21,6 +21,32 @@ logger = logging.getLogger(__name__)
 
 BRollProvider = Literal["pixabay", "pexels"]
 
+MIN_BROLL_DURATION_SEC = 2.0
+MAX_BROLL_DURATION_SEC = 3.0
+MAX_ASPECT_RATIO_MISMATCH = 2.05
+
+_ABSTRACT_WORDS = frozenset(
+    {
+        "funny",
+        "viral",
+        "success",
+        "mindset",
+        "attitude",
+        "strategy",
+        "concept",
+        "idea",
+        "life",
+        "vibe",
+        "good",
+        "bad",
+        "best",
+        "epic",
+        "awesome",
+        "thing",
+        "stuff",
+    }
+)
+
 _STOPWORDS = frozenset(
     {
         "a",
@@ -77,19 +103,21 @@ def _query_hash(query: str) -> str:
 
 
 def build_query_fallbacks(query: str) -> list[str]:
-    """Generate progressively simpler search queries for zero-hit stock API recovery."""
+    """Generate progressively simpler concrete search queries (skipping abstract filler)."""
     normalized = _normalize_query(query)
     if not normalized:
         return []
     words = normalized.split()
-    content = [w for w in words if w not in _STOPWORDS] or words
+    content = [w for w in words if w not in _STOPWORDS and w not in _ABSTRACT_WORDS]
+    if not content:
+        content = [w for w in words if w not in _STOPWORDS] or words
 
-    candidates: list[str] = [normalized]
-    if len(content) >= 3:
-        candidates.append(" ".join(content[-3:]))
-        candidates.append(" ".join(content[:2]))
+    candidates: list[str] = [" ".join(content[:3]) if len(content) > 3 else " ".join(content)]
+    if normalized not in candidates:
+        candidates.append(normalized)
     if len(content) >= 2:
         candidates.append(" ".join(content[-2:]))
+        candidates.append(" ".join(content[:2]))
     if len(content) >= 1:
         candidates.append(content[-1])
         candidates.append(content[0])
@@ -102,6 +130,35 @@ def build_query_fallbacks(query: str) -> list[str]:
             seen.add(item)
             deduped.append(item)
     return deduped
+
+
+def _tag_overlap_score(query: str, tags_str: str) -> int:
+    """Measure literal keyword overlap between search query and stock hit tags."""
+    q_tokens = {
+        w
+        for w in _normalize_query(query).split()
+        if w not in _STOPWORDS and w not in _ABSTRACT_WORDS and len(w) >= 3
+    }
+    if not q_tokens:
+        return 0
+    tag_tokens = {
+        w
+        for w in re.sub(r"[^a-zA-Z0-9\s]+", " ", tags_str.lower()).split()
+        if len(w) >= 3
+    }
+    exact = len(q_tokens & tag_tokens)
+    partial = sum(
+        1 for qt in q_tokens if any(qt in tt or tt in qt for tt in tag_tokens)
+    )
+    return exact * 2 + partial
+
+
+def _is_acceptable_aspect(width: int, height: int) -> bool:
+    """Reject ultra-wide panoramic or ultra-flat strips that crop poorly to 9:16."""
+    if width <= 0 or height <= 0:
+        return False
+    ratio = width / float(height)
+    return (1.0 / MAX_ASPECT_RATIO_MISMATCH) <= ratio <= MAX_ASPECT_RATIO_MISMATCH
 
 
 def _pick_pixabay_stream(
@@ -176,15 +233,19 @@ def _search_pixabay(
         return None
 
     hits = resp.json().get("hits") or []
-    best_entry: tuple[tuple[int, int, int], dict[str, Any]] | None = None
+    best_entry: tuple[tuple[int, int, int, int, int], dict[str, Any]] | None = None
     for hit in hits:
         stream = _pick_pixabay_stream(hit.get("videos") or {}, min_height=min_height)
         if not stream:
             continue
+        aspect_ok = 1 if _is_acceptable_aspect(stream["width"], stream["height"]) else 0
+        if not aspect_ok and len(hits) > 1:
+            continue  # Skip severely mismatched ultra-wide/panoramic hits
         dur = float(hit.get("duration") or 0.0)
         is_vert = 1 if stream["height"] >= stream["width"] else 0
-        enough_dur = 1 if dur >= 3.0 else 0
-        rank = (enough_dur, is_vert, min(stream["height"], 1920))
+        enough_dur = 1 if dur >= 2.5 else 0
+        relevance = _tag_overlap_score(query, str(hit.get("tags") or ""))
+        rank = (aspect_ok, relevance, enough_dur, is_vert, min(stream["height"], 1920))
         candidate = {
             "provider": "pixabay",
             "provider_video_id": str(hit.get("id")),
@@ -192,6 +253,7 @@ def _search_pixabay(
             "width": stream["width"],
             "height": stream["height"],
             "duration_sec": max(1.0, dur),
+            "relevance_score": relevance,
         }
         if best_entry is None or rank > best_entry[0]:
             best_entry = (rank, candidate)
@@ -217,6 +279,8 @@ def _search_pexels(
     for video in videos:
         stream = _pick_pexels_stream(video.get("video_files") or [], min_height=min_height)
         if not stream:
+            continue
+        if not _is_acceptable_aspect(stream["width"], stream["height"]):
             continue
         return {
             "provider": "pexels",
@@ -397,7 +461,9 @@ def fetch_broll_clip(
         raw_path = cache_resolved / str(hit_meta["raw_filename"])
 
     assert raw_path is not None and hit_meta is not None
-    dur_tag = int(round(cut.duration * 10))
+    # Enforce punchy v2 B-roll duration cap [2.0s, 3.0s] so speaker stays center-stage.
+    capped_duration = max(MIN_BROLL_DURATION_SEC, min(MAX_BROLL_DURATION_SEC, round(cut.duration, 3)))
+    dur_tag = int(round(capped_duration * 10))
     prep_filename = (
         f"prep_{hit_meta['provider']}_{hit_meta['provider_video_id']}_"
         f"{target_width}x{target_height}_{fps}fps_d{dur_tag}.mp4"
@@ -406,7 +472,7 @@ def fetch_broll_clip(
         prepared_path = prepare_broll_clip(
             raw_path=raw_path,
             output_path=cache_resolved / prep_filename,
-            duration_sec=cut.duration,
+            duration_sec=capped_duration,
             target_width=target_width,
             target_height=target_height,
             fps=fps,
@@ -415,8 +481,9 @@ def fetch_broll_clip(
         logger.warning("B-roll preparation failed for '%s': %s", cut.search_query, exc)
         return None
 
+    capped_cut = cut.model_copy(update={"duration": capped_duration})
     return BRollAsset(
-        cut=cut,
+        cut=capped_cut,
         local_path=prepared_path,
         raw_path=raw_path,
         provider=hit_meta["provider"],
@@ -424,7 +491,7 @@ def fetch_broll_clip(
         source_url=str(hit_meta["source_url"]),
         width=target_width,
         height=target_height,
-        duration_sec=round(cut.duration, 3),
+        duration_sec=capped_duration,
     )
 
 

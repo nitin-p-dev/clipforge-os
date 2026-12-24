@@ -11,7 +11,18 @@ MIN_CLIP_DURATION_SEC = 25.0
 MAX_CLIP_DURATION_SEC = 115.0
 MAX_HOOK_WORDS = 8
 
-BGMMood = Literal["intense", "podcast", "dark", "chill", "motivational"]
+ClipMood = Literal["comedy", "energetic", "dramatic", "podcast"]
+BGMMood = Literal[
+    "comedy",
+    "energetic",
+    "dramatic",
+    "podcast",
+    # Legacy v1 moods preserved for backwards compatibility
+    "intense",
+    "dark",
+    "chill",
+    "motivational",
+]
 SFXType = Literal["whoosh", "riser", "pop", "boom", "glitch"]
 BRollTransition = Literal[
     "cut",
@@ -137,9 +148,16 @@ class TransformConfig(BaseModel):
         le=0.85,
         description="Target minimum share of clip runtime covered by B-roll interrupts.",
     )
-    bgm_ducking_threshold_db: float = Field(default=-24.0, ge=-60.0, le=-5.0)
+    bgm_ducking_threshold_db: float = Field(default=-26.0, ge=-60.0, le=-5.0)
     bgm_ducking_ratio: float = Field(default=6.0, ge=1.5, le=20.0)
     bgm_base_volume_db: float = Field(default=-16.0, ge=-40.0, le=0.0)
+    allow_synthetic_bgm: bool = Field(
+        default=False,
+        description=(
+            "Allow synthetic ambient fallback BGM on comedy/podcast clips when "
+            "no real track exists in assets/bgm/."
+        ),
+    )
     hook_banner_enabled: bool = Field(default=True)
     hook_banner_duration_sec: float = Field(
         default=5.0,
@@ -192,9 +210,13 @@ class ClipPlan(BaseModel):
         max_length=15,
         description="Normalized hashtags starting with '#'.",
     )
+    mood: ClipMood = Field(
+        default="podcast",
+        description="Content mood category for mood-matched BGM selection.",
+    )
     bgm_mood: BGMMood = Field(
-        ...,
-        description="Background music mood category.",
+        default="podcast",
+        description="Background music mood category (mirrors mood in v2).",
     )
     broll_cuts: list[BRollCut] = Field(
         default_factory=list,

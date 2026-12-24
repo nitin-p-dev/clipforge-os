@@ -20,6 +20,7 @@ from core.models import (
     BRollCut,
     BRollTransition,
     ClipManifest,
+    ClipMood,
     ClipPlan,
     SFXCue,
     SFXType,
@@ -37,6 +38,30 @@ GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-flash-lite-latest",
     "gemini-flash-latest",
 )
+
+# v2 Silence-Gap & Punchline-Safe Pacing Constants
+START_SILENCE_GAP_SEC = 0.30
+END_SILENCE_GAP_SEC = 0.35
+START_PRE_ROLL_SEC = 0.12
+END_TAIL_BUFFER_SEC = 0.25
+END_GRACE_BEYOND_TARGET_SEC = 6.0
+
+HOOK_SAFE_ZONE_SEC = 3.0
+PUNCHLINE_SAFE_ZONE_SEC = 6.0
+MAX_BROLL_CUTS_PER_CLIP = 3
+MIN_BROLL_DURATION_SEC = 2.0
+MAX_BROLL_DURATION_SEC = 3.0
+
+_LEGACY_MOOD_MAP: dict[str, ClipMood] = {
+    "comedy": "comedy",
+    "energetic": "energetic",
+    "dramatic": "dramatic",
+    "podcast": "podcast",
+    "intense": "energetic",
+    "motivational": "energetic",
+    "dark": "dramatic",
+    "chill": "podcast",
+}
 
 _SENTENCE_END_CHARS = (".", "?", "!", "\u0964")  # Includes Devanagari danda
 
@@ -63,15 +88,15 @@ class TranscriptChunk(BaseModel):
 class _GeminiBRollCut(BaseModel):
     start_offset: float = Field(
         ...,
-        description="Seconds from clip start when B-roll appears.",
+        description="Seconds from clip start (>= 3.0s and <= clip_duration - 6.0s - duration).",
     )
     duration: float = Field(
         ...,
-        description="B-roll length between 2.0 and 3.5 seconds.",
+        description="Short cutaway length strictly between 2.0 and 3.0 seconds.",
     )
     search_query: str = Field(
         ...,
-        description="Simple 2-4 word concrete English stock video search query for Pixabay.",
+        description="2-3 concrete literal ENGLISH visual words for Pixabay (no abstract words).",
     )
     transition: BRollTransition = Field(
         default="crossfade",
@@ -104,10 +129,17 @@ class _GeminiClipCandidate(BaseModel):
         ...,
         description="3 to 6 relevant hashtags starting with #.",
     )
-    bgm_mood: BGMMood = Field(..., description="Background music mood track selector.")
+    mood: ClipMood = Field(
+        ...,
+        description="Primary clip mood: comedy, energetic, dramatic, or podcast.",
+    )
+    bgm_mood: ClipMood = Field(
+        ...,
+        description="Background music mood matching mood (comedy, energetic, dramatic, podcast).",
+    )
     broll_cuts: list[_GeminiBRollCut] = Field(
         ...,
-        description="Frequent transformative B-roll cuts every 5-8 seconds (2.0-3.5s each).",
+        description="Max 2-3 punchline-safe literal B-roll cuts (2.0-3.0s each, setup only).",
     )
     sfx_cues: list[_GeminiSFXCue] = Field(
         ...,
@@ -123,30 +155,34 @@ class _GeminiDirectorResponse(BaseModel):
     clips: list[_GeminiClipCandidate]
 
 
-_DIRECTOR_SYSTEM_PROMPT = """You are ClipForge-OS Viral Director, an expert short-form video editor specializing in high-retention, monetization-safe vertical clips (YouTube Shorts, Instagram Reels, Facebook Reels).
+_DIRECTOR_SYSTEM_PROMPT = """You are ClipForge-OS v2 Viral Director, an elite short-form editor specializing in Hindi, Hinglish, and English comedy, stand-up, roasting, and high-retention podcast clips (Instagram Reels, YouTube Shorts, Facebook Reels).
 
-Analyze the timestamped transcript excerpt and identify the strongest self-contained viral clips.
+Analyze the timestamped transcript excerpt and select ONLY complete, laugh-out-loud or deeply engaging self-contained moments.
 
-STRICT RULES:
-1. DURATION: Every clip MUST be strictly between 30 and 115 seconds (NEVER over 120 seconds).
-   - Start with a scroll-stopping hook, contrarian claim, dramatic question, or intense curiosity gap.
-   - End on a complete sentence, clear takeaway, or punchline. Never cut mid-thought.
-   - Use exact absolute timestamps in seconds from the transcript lines provided.
-2. HOOK TITLE (`hook_title`): Punchy, curiosity-driving headline for the top banner. MAXIMUM 8 WORDS.
-3. TRANSFORMATIVE B-ROLL (`broll_cuts`):
-   - Insert frequent B-roll interrupts EVERY 5 to 8 seconds throughout the clip.
-   - Each B-roll cut MUST last between 2.0 and 3.5 seconds and MUST NOT overlap another cut.
-   - `start_offset` is relative to clip start (`0.0` <= `start_offset`, `start_offset + duration <= clip_duration`).
-   - CRITICAL: `search_query` MUST ALWAYS be simple, concrete ENGLISH keywords (2-4 words) for Pixabay Video API (e.g., "stock market chart", "person typing laptop", "city traffic night", "counting cash money"), EVEN IF the spoken transcript is in Hindi or Hinglish!
-4. SOUND EFFECTS (`sfx_cues`):
-   - Keep cues strategic and non-spammy (roughly 1 cue every 6-12 seconds).
-   - Use `whoosh` on key B-roll transitions, `pop` on stats/numbers/facts, `riser` or `boom` on big reveals, and `glitch` on sharp pattern interrupts.
-   - `timestamp_offset` is relative to clip start (`0.0 <= timestamp_offset < clip_duration`).
-5. METADATA:
-   - Assign `virality_score` (1-100) honestly based on hook, emotional charge, novelty, and payoff.
-   - Choose `bgm_mood` from: intense, podcast, dark, chill, motivational.
-   - Write an engaging `caption_text` and 3-6 relevant `hashtags` (with leading `#`).
-6. Output STRICT JSON matching the requested schema only."""
+STRICT NARRATIVE & EDITING RULES:
+1. COMPLETE NARRATIVE ARC (NON-NEGOTIABLE):
+   - Every clip MUST deliver a complete arc: Hook -> Setup -> Punchline / Full Answer -> Natural Reaction/Pause.
+   - NEVER start mid-thought, mid-sentence, or mid-answer.
+   - NEVER end before the punchline, comeback, roast, or full answer lands completely.
+   - Prioritize sharp comedic timing, witty comebacks, roasting, relatable Indian/global stories, and high-retention tension over filler chatter or slow intros.
+2. DURATION: Strictly between 30 and 115 seconds (NEVER over 120 seconds).
+   - Use exact absolute timestamps in seconds from the provided transcript lines.
+3. HOOK TITLE (`hook_title`): Punchy, curiosity-driving headline for the top banner. MAXIMUM 8 WORDS.
+4. MOOD (`mood` & `bgm_mood`): Choose EXACTLY ONE from:
+   - "comedy" (stand-up, jokes, roasting, witty banter, funny stories)
+   - "energetic" (high-energy motivation, hype moments, rapid insights)
+   - "dramatic" (intense revelations, suspense, emotional stories, hot takes)
+   - "podcast" (thoughtful conversation, calm Q&A, storytelling)
+5. PUNCHLINE-SAFE, LITERAL B-ROLL (`broll_cuts`):
+   - MAX 2 to 3 short cutaways per clip (2.0s to 3.0s each). Fewer literal cuts beat distracting filler!
+   - Place B-roll ONLY during setup/explanation when a concrete visual noun or action is literally mentioned.
+   - FORBIDDEN ZONES: NEVER place B-roll in the first 3.0 seconds (hook) OR the final 6.0 seconds (punchline/reaction). The speaker's facial expressions MUST stay visible!
+   - `search_query` MUST be 2-3 concrete literal ENGLISH visual keywords for Pixabay (e.g., "traffic jam cars", "counting cash", "person typing laptop", "coffee cup pouring"), EVEN IF the spoken transcript is Hindi or Hinglish! Avoid abstract words like "success", "mindset", "funny", "viral", "life", "attitude".
+6. SOUND EFFECTS (`sfx_cues`):
+   - Strategic, light, non-spammy (roughly 1 cue every 8-14 seconds; never drown a punchline!).
+   - `whoosh` on B-roll transitions, `pop` on key numbers/facts, `riser`/`boom` on big reveals, `glitch` on sharp pattern interrupts.
+7. METADATA: Honest `virality_score` (1-100), engaging `caption_text`, and 3-6 relevant `hashtags` (leading `#`).
+8. Output STRICT JSON matching the requested schema only."""
 
 
 def chunk_transcript(
@@ -208,6 +244,48 @@ def _ends_sentence(word: str) -> bool:
     return bool(stripped) and stripped.endswith(_SENTENCE_END_CHARS)
 
 
+def _is_sentence_start(ordered: list[WordTimestamp], idx: int) -> bool:
+    """True if word ``idx`` begins after punctuation or a >=0.30s silence pause."""
+    if idx <= 0:
+        return True
+    prev_word = ordered[idx - 1]
+    gap = ordered[idx].start - prev_word.end
+    return _ends_sentence(prev_word.word) or gap >= START_SILENCE_GAP_SEC
+
+
+def _is_sentence_end(ordered: list[WordTimestamp], idx: int) -> bool:
+    """True if word ``idx`` ends on sentence punctuation or precedes a >=0.35s pause."""
+    if idx >= len(ordered) - 1:
+        return True
+    curr_word = ordered[idx]
+    gap = ordered[idx + 1].start - curr_word.end
+    return _ends_sentence(curr_word.word) or gap >= END_SILENCE_GAP_SEC
+
+
+def _apply_start_preroll(ordered: list[WordTimestamp], start_idx: int) -> float:
+    """Apply -0.12s breathing pre-roll without clipping the previous word."""
+    raw = ordered[start_idx].start - START_PRE_ROLL_SEC
+    if start_idx > 0:
+        prev_end = ordered[start_idx - 1].end
+        if raw < prev_end + 0.01:
+            return round(max(0.0, min(ordered[start_idx].start, prev_end + 0.01)), 3)
+    return round(max(0.0, raw), 3)
+
+
+def _apply_end_tail(
+    ordered: list[WordTimestamp],
+    end_idx: int,
+    upper_bound: float,
+) -> float:
+    """Apply +0.25s tail buffer so punchlines/answers never clip abruptly."""
+    raw = min(upper_bound, ordered[end_idx].end + END_TAIL_BUFFER_SEC)
+    if end_idx + 1 < len(ordered):
+        next_start = ordered[end_idx + 1].start
+        if next_start > ordered[end_idx].end and raw > next_start - 0.02:
+            raw = max(ordered[end_idx].end, next_start - 0.02)
+    return round(min(upper_bound, raw), 3)
+
+
 def snap_clip_to_word_boundaries(
     start_sec: float,
     end_sec: float,
@@ -216,11 +294,18 @@ def snap_clip_to_word_boundaries(
     max_duration_sec: float = MAX_CLIP_DURATION_SEC,
     source_duration_sec: Optional[float] = None,
 ) -> tuple[float, float]:
-    """Snap clip boundaries to exact word timings so speech never cuts mid-word."""
+    """Snap clip boundaries to real silence-gap & punctuation sentence boundaries.
+
+    - Start snap: nearest sentence start (after ``.?!।`` or silence >= 0.30s) with
+      a ``-0.12s`` pre-roll breathing buffer.
+    - End snap: extends up to ``+6.0s`` grace beyond target if mid-sentence so the
+      speaker finishes the punchline/answer (``.?!।`` or silence >= 0.35s), adding
+      a ``+0.25s`` tail buffer.
+    """
     upper_bound = (
         float(source_duration_sec)
         if source_duration_sec is not None and source_duration_sec > 0
-        else (words[-1].end if words else max(end_sec, min_duration_sec))
+        else (words[-1].end + END_TAIL_BUFFER_SEC if words else max(end_sec, min_duration_sec))
     )
     clamped_start = max(0.0, min(float(start_sec), upper_bound))
     clamped_end = max(clamped_start, min(float(end_sec), upper_bound))
@@ -237,62 +322,92 @@ def snap_clip_to_word_boundaries(
 
     ordered = sorted(words, key=lambda w: (w.start, w.end))
 
-    # Snap start to nearest word start.
+    # --- Start Snap (sentence punctuation or silence gap >= 0.30s) ---
+    sent_starts = [i for i in range(len(ordered)) if _is_sentence_start(ordered, i)]
+    local_starts = [i for i in sent_starts if abs(ordered[i].start - clamped_start) <= 8.0]
+    pool_starts = local_starts or sent_starts
+
     start_idx = min(
-        range(len(ordered)),
-        key=lambda i: abs(ordered[i].start - clamped_start),
+        pool_starts,
+        key=lambda i: abs(ordered[i].start - clamped_start)
+        + (0.25 if ordered[i].start > clamped_start else 0.0),
     )
-    snapped_start = ordered[start_idx].start
+    snapped_start = _apply_start_preroll(ordered, start_idx)
 
-    # Snap end to nearest word end, gently favoring sentence punctuation within +/- 1.5s.
-    def _end_cost(idx: int) -> float:
-        dist = abs(ordered[idx].end - clamped_end)
-        bonus = -0.6 if (_ends_sentence(ordered[idx].word) and dist <= 1.5) else 0.0
-        return dist + bonus
+    # --- End Snap (extend up to +6.0s grace to complete punchline/answer) ---
+    sent_ends = [i for i in range(start_idx, len(ordered)) if _is_sentence_end(ordered, i)]
+    valid_sent_ends = [
+        i
+        for i in sent_ends
+        if min_duration_sec
+        <= (_apply_end_tail(ordered, i, upper_bound) - snapped_start)
+        <= max_duration_sec
+    ]
 
-    end_idx = min(
-        range(start_idx, len(ordered)),
-        key=_end_cost,
-    )
-    snapped_end = ordered[end_idx].end
-
-    # Ensure snapped end never exceeds source duration when words exist slightly past probe.
-    while end_idx > start_idx and snapped_end > upper_bound:
-        end_idx -= 1
-        snapped_end = ordered[end_idx].end
-
-    # Enforce maximum clip duration by pulling end_idx backward.
-    while end_idx > start_idx and (snapped_end - snapped_start) > max_duration_sec:
-        end_idx -= 1
-        snapped_end = ordered[end_idx].end
-
-    # Prefer ending on sentence punctuation inside the tail window if still within bounds.
-    if (snapped_end - snapped_start) > min_duration_sec:
-        tail_candidates = [
+    # Prefer a complete sentence/pause ending AT or just AFTER clamped_end (<= +6.0s grace).
+    forward_grace = [
+        i
+        for i in valid_sent_ends
+        if (clamped_end - 0.35) <= ordered[i].end <= (clamped_end + END_GRACE_BEYOND_TARGET_SEC)
+    ]
+    if forward_grace:
+        end_idx = forward_grace[0]
+    elif valid_sent_ends:
+        end_idx = min(valid_sent_ends, key=lambda i: abs(ordered[i].end - clamped_end))
+    else:
+        # Fallback if transcript has no valid sentence boundary inside [min, max]
+        candidates = [
             i
-            for i in range(start_idx, end_idx + 1)
-            if _ends_sentence(ordered[i].word)
-            and min_duration_sec <= (ordered[i].end - snapped_start) <= max_duration_sec
-            and (snapped_end - ordered[i].end) <= 4.0
+            for i in range(start_idx, len(ordered))
+            if min_duration_sec
+            <= (_apply_end_tail(ordered, i, upper_bound) - snapped_start)
+            <= max_duration_sec
         ]
-        if tail_candidates:
-            end_idx = tail_candidates[-1]
-            snapped_end = ordered[end_idx].end
+        if candidates:
+            end_idx = min(candidates, key=lambda i: abs(ordered[i].end - clamped_end))
+        else:
+            end_idx = min(
+                range(start_idx, len(ordered)),
+                key=lambda i: abs(ordered[i].end - clamped_end),
+            )
 
-    # Enforce minimum duration by extending end_idx forward, then start_idx backward.
+    snapped_end = _apply_end_tail(ordered, end_idx, upper_bound)
+
+    # Final safety guard on duration bounds along sentence boundaries first.
+    while end_idx > start_idx and (snapped_end - snapped_start) > max_duration_sec:
+        earlier_ends = [i for i in sent_ends if i < end_idx]
+        end_idx = earlier_ends[-1] if earlier_ends else (end_idx - 1)
+        snapped_end = _apply_end_tail(ordered, end_idx, upper_bound)
+
+    if (snapped_end - snapped_start) < min_duration_sec:
+        later_ends = [
+            i
+            for i in sent_ends
+            if i > end_idx
+            and (_apply_end_tail(ordered, i, upper_bound) - snapped_start) <= max_duration_sec
+        ]
+        for cand_end in later_ends:
+            cand_val = _apply_end_tail(ordered, cand_end, upper_bound)
+            end_idx = cand_end
+            snapped_end = cand_val
+            if (snapped_end - snapped_start) >= min_duration_sec:
+                break
+
     while end_idx + 1 < len(ordered) and (snapped_end - snapped_start) < min_duration_sec:
-        next_end = ordered[end_idx + 1].end
-        if next_end > upper_bound or (next_end - snapped_start) > max_duration_sec:
+        next_val = _apply_end_tail(ordered, end_idx + 1, upper_bound)
+        if (next_val - snapped_start) > max_duration_sec:
             break
         end_idx += 1
-        snapped_end = next_end
+        snapped_end = next_val
 
     while start_idx > 0 and (snapped_end - snapped_start) < min_duration_sec:
-        prev_start = ordered[start_idx - 1].start
-        if (snapped_end - prev_start) > max_duration_sec:
+        earlier_starts = [i for i in sent_starts if i < start_idx]
+        cand_start = earlier_starts[-1] if earlier_starts else (start_idx - 1)
+        cand_val = _apply_start_preroll(ordered, cand_start)
+        if (snapped_end - cand_val) > max_duration_sec:
             break
-        start_idx -= 1
-        snapped_start = prev_start
+        start_idx = cand_start
+        snapped_start = cand_val
 
     return round(max(0.0, snapped_start), 3), round(min(upper_bound, snapped_end), 3)
 
@@ -309,32 +424,45 @@ def _align_cues_to_snapped_window(
     snapped_start: float,
     snapped_duration: float,
 ) -> tuple[list[BRollCut], list[SFXCue]]:
-    """Shift B-roll/SFX offsets after snapping and enforce clean non-overlapping bounds."""
+    """Shift cues post-snap and enforce punchline-safe literal B-roll guardrails.
+
+    v2 B-roll guardrails:
+    - Duration strictly capped to [2.0s, 3.0s]
+    - Forbidden in first 3.0s (hook) and final 6.0s (punchline/reaction)
+    - Maximum 3 non-overlapping cutaways per clip
+    """
     shift = orig_start - snapped_start
+    latest_allowed_end = snapped_duration - PUNCHLINE_SAFE_ZONE_SEC
 
     cleaned_broll: list[BRollCut] = []
     sorted_raw_broll = sorted(
         raw_broll,
         key=lambda item: float(item.get("start_offset", 0.0)),
     )
-    prev_end = 0.0
+    prev_end = HOOK_SAFE_ZONE_SEC
     for item in sorted_raw_broll:
+        if len(cleaned_broll) >= MAX_BROLL_CUTS_PER_CLIP:
+            break
         query = " ".join(str(item.get("search_query", "")).split())
         if len(query) < 2:
             continue
         offset = round(float(item.get("start_offset", 0.0)) + shift, 3)
-        dur = round(float(item.get("duration", 2.5)), 3)
+        dur = max(
+            MIN_BROLL_DURATION_SEC,
+            min(MAX_BROLL_DURATION_SEC, round(float(item.get("duration", 2.5)), 3)),
+        )
+        # Never intrude on the first 3.0s hook or overlap previous cut
+        if offset < HOOK_SAFE_ZONE_SEC:
+            continue
         if offset < prev_end:
             offset = round(prev_end, 3)
-        if offset >= snapped_duration - 0.5:
-            continue
-        dur = min(dur, round(snapped_duration - offset, 3), 15.0)
-        if dur < 0.5:
+        # Never intrude on the final 6.0s punchline / reaction zone
+        if offset + dur > latest_allowed_end:
             continue
         transition = str(item.get("transition", "crossfade")).strip()
         cleaned_broll.append(
             BRollCut(
-                start_offset=max(0.0, offset),
+                start_offset=offset,
                 duration=dur,
                 search_query=query[:120],
                 transition=transition,  # type: ignore[arg-type]
@@ -444,6 +572,9 @@ def _normalize_candidate_to_clip_plan(
     score = int(raw_clip.get("virality_score", 70))
     score = max(1, min(100, score))
 
+    raw_mood = str(raw_clip.get("mood") or raw_clip.get("bgm_mood") or "podcast").strip().lower()
+    normalized_mood: ClipMood = _LEGACY_MOOD_MAP.get(raw_mood, "podcast")
+
     return ClipPlan(
         clip_id=_slug_clip_id(clip_index, hook_title),
         start_sec=snapped_start,
@@ -453,7 +584,8 @@ def _normalize_candidate_to_clip_plan(
         hook_title=hook_title,
         caption_text=str(raw_clip.get("caption_text", "")).strip(),
         hashtags=list(raw_clip.get("hashtags") or []),
-        bgm_mood=str(raw_clip.get("bgm_mood", "podcast")).strip(),  # type: ignore[arg-type]
+        mood=normalized_mood,
+        bgm_mood=normalized_mood,
         broll_cuts=broll_cuts,
         sfx_cues=sfx_cues,
         reasoning=str(raw_clip.get("reasoning", "")).strip()[:1000],
@@ -587,11 +719,12 @@ def _request_chunk_candidates(
         f"Total video duration: {source_duration_sec:.2f}s\n"
         f"Analyzing chunk #{chunk.index + 1}: {chunk.start_sec:.2f}s to "
         f"{chunk.end_sec:.2f}s ({chunk_span:.1f}s)\n\n"
-        f"Select up to {target_candidates} best non-overlapping viral clips within "
-        f"this window (each strictly {int(min_clip_sec)}-{int(MAX_CLIP_DURATION_SEC)}s).\n"
-        f"Remember: hook_title MUST be <= {MAX_HOOK_WORDS} words, and every "
-        f"broll_cuts[].search_query MUST be simple concrete ENGLISH keywords "
-        f"(2-4 words) for Pixabay Video API.\n\n"
+        f"Select up to {target_candidates} best non-overlapping complete-arc viral clips "
+        f"(Hook -> Setup -> Punchline/Full Answer -> Reaction) within this window "
+        f"(each strictly {int(min_clip_sec)}-{int(MAX_CLIP_DURATION_SEC)}s).\n"
+        f"Remember: hook_title <= {MAX_HOOK_WORDS} words, mood in "
+        f"(comedy|energetic|dramatic|podcast), max 2-3 literal English broll_cuts "
+        f"(2.0-3.0s each, NEVER in first 3s or final 6s).\n\n"
         f"TIMESTAMPED TRANSCRIPT:\n{chunk.render_prompt_text()}"
     )
 

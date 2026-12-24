@@ -15,6 +15,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from core.config import get_settings, is_configured_value  # noqa: E402
 from core.director import (  # noqa: E402
+    END_TAIL_BUFFER_SEC,
+    START_PRE_ROLL_SEC,
+    _align_cues_to_snapped_window,
     chunk_transcript,
     deduplicate_and_rank_clips,
     generate_clip_manifest,
@@ -89,7 +92,7 @@ def test_word_boundary_snapping() -> None:
     segments, words = _build_word_stream(sentences)
     total_dur = words[-1].end + 0.5
 
-    # Pick deliberately mid-word boundaries (e.g., 5.38s and 36.10s)
+    # Pick mid-sentence start (5.38s) and end (36.10s) and confirm v2 silence/sentence snapping + buffers
     snapped_start, snapped_end = snap_clip_to_word_boundaries(
         start_sec=5.38,
         end_sec=36.10,
@@ -98,13 +101,15 @@ def test_word_boundary_snapping() -> None:
         max_duration_sec=115.0,
         source_duration_sec=total_dur,
     )
-    word_starts = {w.start for w in words}
-    word_ends = {w.end for w in words}
-    assert snapped_start in word_starts, f"{snapped_start} not on exact word start"
-    assert snapped_end in word_ends, f"{snapped_end} not on exact word end"
+    # Must snap start to sentence start (5.200s) minus -0.12s pre-roll (5.080s)
+    assert snapped_start <= 5.200 and abs((5.200 - snapped_start) - START_PRE_ROLL_SEC) < 0.015, (
+        f"Unexpected pre-roll start: {snapped_start}"
+    )
+    # Must extend end past mid-sentence 36.10s to complete sentence end + tail buffer
+    assert snapped_end >= 36.10, f"Expected end to extend past mid-sentence cut, got {snapped_end}"
     assert 30.0 <= (snapped_end - snapped_start) <= 115.0
 
-    # Too-short window must auto-expand cleanly to >= 30s
+    # Too-short window must auto-expand cleanly to >= 30s along sentence boundaries
     short_s, short_e = snap_clip_to_word_boundaries(
         start_sec=5.2,
         end_sec=12.0,
@@ -114,11 +119,78 @@ def test_word_boundary_snapping() -> None:
         source_duration_sec=total_dur,
     )
     assert (short_e - short_s) >= 30.0, f"Expected >=30s, got {short_e - short_s:.2f}s"
-    assert short_s in word_starts and short_e in word_ends
+    assert short_e <= total_dur
     print(
-        f"[PASS] Word-boundary snapping verified "
+        f"[PASS] Word-boundary & pre-roll/tail snapping verified "
         f"(snapped={snapped_start:.3f}s-{snapped_end:.3f}s, "
         f"expanded={short_s:.3f}s-{short_e:.3f}s)."
+    )
+
+
+def test_mid_sentence_silence_snapping_and_broll_guards() -> None:
+    # Build a comedy clip transcript with an explicit silence gap (>=0.35s) and punchline finishing +2.6s after target end.
+    sentences = [
+        (0.0, "Intro filler talking about traffic in Mumbai", 0.35),
+        # Silence gap of >0.45s before hook sentence starts at 4.0s
+        (4.0, "Bro my manager told me we are like a family.", 0.38),
+        (9.2, "So I asked him for a twenty percent raise yesterday.", 0.38),
+        (14.5, "He stared at his coffee mug for ten full seconds.", 0.38),
+        (20.0, "Then he looked up and slowly nodded like a monk.", 0.38),
+        (25.6, "And then he literally transferred me to his uncle's startup", 0.38),
+        # Note: sentence finishes WITHOUT trailing punctuation, followed by 0.6s pause before next thought
+        (31.2, "to work on weekends for exposure.", 0.38),
+        # Next sentence starts after 0.70s silence gap at 35.8s
+        (35.8, "Okay moving on to the next listener question.", 0.38),
+    ]
+    _segs, words = _build_word_stream(sentences)
+    total_dur = words[-1].end + 1.0
+
+    # Deliberately request MID-SENTENCE start (6.2s) and MID-PUNCHLINE end (32.2s)
+    snapped_s, snapped_e = snap_clip_to_word_boundaries(
+        start_sec=6.2,
+        end_sec=32.2,
+        words=words,
+        min_duration_sec=30.0,
+        max_duration_sec=115.0,
+        source_duration_sec=total_dur,
+    )
+    # Start must snap back to hook sentence start (4.0s) minus 0.12s = 3.88s
+    assert abs(snapped_s - (4.0 - START_PRE_ROLL_SEC)) < 0.05, (
+        f"Expected start ~3.88s (sentence start - 0.12s), got {snapped_s}"
+    )
+    # End must extend past mid-punchline 32.2s to the end of "exposure." + 0.25s tail!
+    exposure_word = next(w for w in words if w.word == "exposure.")
+    expected_end = round(exposure_word.end + END_TAIL_BUFFER_SEC, 3)
+    assert snapped_e > 32.2, f"Expected end to extend past mid-punchline 32.2s, got {snapped_e}"
+    assert abs(snapped_e - expected_end) < 0.05, (
+        f"Expected punchline end ~{expected_end:.3f}s, got {snapped_e:.3f}s"
+    )
+
+    # Verify punchline-safe B-roll guardrails (forbidden in first 3s & last 6s, max 3 cuts, 2-3s each)
+    raw_broll = [
+        {"start_offset": 1.0, "duration": 2.5, "search_query": "traffic jam cars"},       # FORBIDDEN (hook)
+        {"start_offset": 6.5, "duration": 5.5, "search_query": "coffee mug desk"},        # Clamped -> 3.0s
+        {"start_offset": 12.0, "duration": 1.2, "search_query": "office laptop typing"},  # Clamped -> 2.0s
+        {"start_offset": 18.0, "duration": 2.5, "search_query": "stressed worker desk"},  # Kept (#3)
+        {"start_offset": 22.0, "duration": 2.5, "search_query": "extra fourth cut"},      # Dropped (max 3)
+        {"start_offset": 29.0, "duration": 2.5, "search_query": "laughing crowd club"},   # FORBIDDEN (punchline)
+    ]
+    cleaned_broll, _sfx = _align_cues_to_snapped_window(
+        raw_broll=raw_broll,
+        raw_sfx=[],
+        orig_start=snapped_s,
+        snapped_start=snapped_s,
+        snapped_duration=33.0,
+    )
+    assert len(cleaned_broll) == 3, f"Expected 3 safe cuts, got {len(cleaned_broll)}: {cleaned_broll}"
+    for cut in cleaned_broll:
+        assert cut.start_offset >= 3.0, f"Hook safe zone violated: {cut}"
+        assert (cut.start_offset + cut.duration) <= (33.0 - 6.0), f"Punchline zone violated: {cut}"
+        assert 2.0 <= cut.duration <= 3.0, f"B-roll duration out of [2.0, 3.0]: {cut}"
+
+    print(
+        f"[PASS] v2 silence/punchline snapping + B-roll safe zones verified "
+        f"(start={snapped_s:.3f}s, end={snapped_e:.3f}s, safe_broll={len(cleaned_broll)})."
     )
 
 
@@ -359,13 +431,14 @@ def test_live_gemini_director() -> None:
 
         for clip in reloaded.clips:
             assert 30.0 <= (clip.duration_sec or 0.0) <= 115.0
-            assert clip.start_sec in word_starts, f"{clip.start_sec} not snapped to word start"
-            assert clip.end_sec in word_ends, f"{clip.end_sec} not snapped to word end"
             assert len(clip.hook_title.split()) <= 8
-            assert len(clip.broll_cuts) >= 3, f"Expected frequent B-roll cuts, got {len(clip.broll_cuts)}"
-            # Check B-roll search queries are ASCII English keywords
+            assert len(clip.broll_cuts) <= 3, f"Expected max 3 safe B-roll cuts, got {len(clip.broll_cuts)}"
+            # Check B-roll search queries are ASCII English keywords inside safe zones
             for cut in clip.broll_cuts:
                 assert cut.search_query.isascii(), f"Non-English B-roll query: {cut.search_query}"
+                assert 2.0 <= cut.duration <= 3.0
+                assert cut.start_offset >= 3.0
+                assert (cut.start_offset + cut.duration) <= ((clip.duration_sec or 0.0) - 6.0)
 
         top = reloaded.clips[0]
         print(
@@ -392,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 72)
     test_imports_and_requirements()
     test_word_boundary_snapping()
+    test_mid_sentence_silence_snapping_and_broll_guards()
     test_long_transcript_chunking_and_dedup()
     test_cache_and_ffmpeg_space_paths()
     test_wav_to_float32_loader()

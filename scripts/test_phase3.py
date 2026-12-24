@@ -14,7 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from core.audio_mixer import mix_clip_audio  # noqa: E402
+from core.audio_mixer import mix_clip_audio, select_bgm_track  # noqa: E402
 from core.broll_fetcher import build_query_fallbacks, fetch_broll_clip  # noqa: E402
 from core.captions import generate_ass_subtitles  # noqa: E402
 from core.config import get_settings, is_configured_value  # noqa: E402
@@ -122,9 +122,15 @@ def main() -> int:
     asset_summary = ensure_starter_assets(settings.paths.assets_dir)
     for req_sfx in ("whoosh.wav", "riser.wav", "pop.wav", "boom.wav", "glitch.wav"):
         assert (settings.paths.sfx_dir / req_sfx).is_file(), f"Missing {req_sfx}"
+    for mood_dir in ("comedy", "energetic", "dramatic", "podcast"):
+        assert (settings.paths.bgm_dir / mood_dir).is_dir(), f"Missing assets/bgm/{mood_dir}/"
+    # Verify ALLOW_SYNTHETIC_BGM=false skips synthetic podcast_default.wav for comedy/podcast
+    assert select_bgm_track("comedy", settings.paths.bgm_dir, allow_synthetic=False) is None
+    assert select_bgm_track("podcast", settings.paths.bgm_dir, allow_synthetic=False) is None
     print(
-        f"[PASS] Starter assets ready (SFX created={len(asset_summary['sfx_created'])}, "
-        f"BGM created={len(asset_summary['bgm_created'])}, font={asset_summary['font_name']})."
+        f"[PASS] Starter assets & mood folders ready (SFX created={len(asset_summary['sfx_created'])}, "
+        f"BGM created={len(asset_summary['bgm_created'])}, font={asset_summary['font_name']}, "
+        "comedy/podcast skip synthetic BGM by default)."
     )
 
     # 2. Query simplification check
@@ -209,7 +215,10 @@ def main() -> int:
         WordTimestamp(word="faster", start=6.58, end=7.08),
         WordTimestamp(word="today.", start=7.12, end=7.72),
     ]
-    cfg = TransformConfig(watermark_text=settings.channel_watermark_text or "@ClipForgeTest")
+    cfg = TransformConfig(
+        watermark_text=settings.channel_watermark_text or "@ClipForgeTest",
+        allow_synthetic_bgm=True,  # Smoke test explicitly exercises sidechain ducking
+    )
 
     # 6. Reframer keyframes
     keyframes = detect_face_crop_keyframes(

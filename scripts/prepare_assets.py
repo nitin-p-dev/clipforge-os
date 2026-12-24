@@ -187,6 +187,8 @@ def ensure_starter_assets(assets_dir: Path | None = None, overwrite: bool = Fals
     fonts_dir = base / "fonts"
     sfx_dir.mkdir(parents=True, exist_ok=True)
     bgm_dir.mkdir(parents=True, exist_ok=True)
+    for mood_folder in ("comedy", "energetic", "dramatic", "podcast"):
+        (bgm_dir / mood_folder).mkdir(parents=True, exist_ok=True)
     fonts_dir.mkdir(parents=True, exist_ok=True)
 
     rng = np.random.default_rng(42)

@@ -12,8 +12,13 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.audio_mixer import mix_clip_audio
-from core.broll_fetcher import BRollAsset, fetch_broll_for_plan
+from core.audio_mixer import mix_clip_audio, select_bgm_track
+from core.broll_fetcher import (
+    MAX_BROLL_DURATION_SEC,
+    MIN_BROLL_DURATION_SEC,
+    BRollAsset,
+    fetch_broll_for_plan,
+)
 from core.captions import generate_ass_subtitles
 from core.ingest import find_ffmpeg_binary, probe_video_metadata
 from core.models import ClipManifest, ClipPlan, TransformConfig
@@ -244,11 +249,17 @@ def _build_composite_filtergraph(
         start_off = max(0.0, round(asset.cut.start_offset, 3))
         if start_off >= clip_duration_sec - 0.2:
             continue
-        dur = min(round(asset.cut.duration, 3), round(clip_duration_sec - start_off, 3))
+        dur = min(
+            MAX_BROLL_DURATION_SEC,
+            round(asset.cut.duration, 3),
+            round(clip_duration_sec - start_off, 3),
+        )
+        if dur < MIN_BROLL_DURATION_SEC and clip_duration_sec - start_off < MIN_BROLL_DURATION_SEC:
+            continue
         if dur < 0.3:
             continue
         end_off = round(start_off + dur, 3)
-        fade_d = min(0.22, dur * 0.25)
+        fade_d = min(0.18, dur * 0.22)
         fade_out_st = max(0.0, dur - fade_d)
 
         br_label = f"br_{i}"
@@ -474,11 +485,27 @@ def render_job_clips(
     job_output_dir.mkdir(parents=True, exist_ok=True)
 
     config = manifest.transform_config
+    env_allow_synth = os.getenv("ALLOW_SYNTHETIC_BGM", "").strip().lower()
+    allow_synthetic = (
+        config.allow_synthetic_bgm
+        if not env_allow_synth
+        else env_allow_synth in {"1", "true", "yes", "on"}
+    )
     rendered: list[RenderedClip] = []
+    bgm_used_by_clip: dict[str, str] = {}
+    last_bgm_path: Optional[Path] = None
 
     for idx, clip_plan in enumerate(manifest.clips, start=1):
         clip_dur = clip_plan.end_sec - clip_plan.start_sec
-        logger.info("Rendering clip %d/%d: %s (%.1fs)", idx, len(manifest.clips), clip_plan.clip_id, clip_dur)
+        clip_mood = clip_plan.mood or clip_plan.bgm_mood
+        logger.info(
+            "Rendering clip %d/%d: %s (%.1fs, mood=%s)",
+            idx,
+            len(manifest.clips),
+            clip_plan.clip_id,
+            clip_dur,
+            clip_mood,
+        )
 
         # 1. Stock B-roll fetch + 9:16 prep (cached under work/cache/broll/)
         broll_assets = fetch_broll_for_plan(
@@ -501,17 +528,33 @@ def render_job_clips(
             smoothing_window=config.face_smoothing_window,
         )
 
-        # 3. Speech + SFX + sidechain-ducked BGM master audio (-14 LUFS)
+        # 3. Mood-matched real BGM selection (no consecutive repeats; skip synthetic on comedy/podcast)
+        exclude_set = {last_bgm_path} if last_bgm_path is not None else None
+        selected_bgm = select_bgm_track(
+            mood=clip_mood,
+            bgm_dir=bgm_dir,
+            allow_synthetic=allow_synthetic,
+            exclude_paths=exclude_set,
+        )
+        if selected_bgm is not None:
+            last_bgm_path = selected_bgm
+            bgm_used_by_clip[clip_plan.clip_id] = selected_bgm.name
+            print(f"  [AUDIO] Clip {idx} mood={clip_mood} -> BGM: {selected_bgm.name}")
+        else:
+            bgm_used_by_clip[clip_plan.clip_id] = "none (clean voice + SFX)"
+            print(f"  [AUDIO] Clip {idx} mood={clip_mood} -> clean voice + SFX (no synthetic BGM)")
+
         mixed_audio = mix_clip_audio(
             voice_wav_path=source_audio_path,
             clip_duration_sec=clip_dur,
-            bgm_mood=clip_plan.bgm_mood,
+            bgm_mood=clip_mood,
             sfx_cues=clip_plan.sfx_cues,
             output_audio_path=clip_work_dir / f"clip_{idx:02d}_audio.wav",
             bgm_dir=bgm_dir,
             sfx_dir=sfx_dir,
-            config=config,
+            config=config.model_copy(update={"allow_synthetic_bgm": allow_synthetic}),
             clip_start_sec=clip_plan.start_sec,
+            bgm_track_override=selected_bgm,
         )
 
         # 4. Styled .ass karaoke captions + top 3s hook banner + watermark
@@ -564,6 +607,8 @@ def render_job_clips(
                 "encoder_used": r.encoder_used,
                 "broll_count": r.broll_count,
                 "sfx_count": r.sfx_count,
+                "mood": r.plan.mood,
+                "bgm_track": bgm_used_by_clip.get(r.clip_id, "none"),
                 "virality_score": r.plan.virality_score,
                 "hook_title": r.plan.hook_title,
             }

@@ -224,7 +224,10 @@ def _run_live_pipeline(
         f"[bold cyan][3/3 Director][/bold cyan] Directing up to {max_clips} viral clips "
         f"with model '{settings.gemini_model}'..."
     )
-    transform_cfg = TransformConfig(watermark_text=settings.channel_watermark_text)
+    transform_cfg = TransformConfig(
+        watermark_text=settings.channel_watermark_text,
+        allow_synthetic_bgm=settings.allow_synthetic_bgm,
+    )
     manifest = generate_clip_manifest(
         transcript=transcript,
         source_url=ingested.source_url,
