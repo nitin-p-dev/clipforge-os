@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -312,22 +314,134 @@ def test_runway_alert_calculation_and_throttling() -> None:
     print("[PASS] (d) Runway hours alert (~4h), 6h throttle, and 90m lock guard verified.")
 
 
+def test_stale_kaggle_lock_auto_recovery() -> None:
+    alerts: list[tuple[str, str]] = []
+    settings = get_settings(reload=True).model_copy(
+        update={
+            "supabase_url": "https://example.supabase.co",
+            "supabase_service_key": "fake-service-key-for-unit-test",
+            "low_queue_threshold": 2,
+            "post_interval_hours": 2,
+            "kaggle_username": "testuser",
+            "kaggle_key": "testkey",
+            "telegram_bot_token": None,
+            "telegram_chat_id": None,
+        }
+    )
+
+    for terminal_status in (
+        'itsonetieal/notebookcea612d7e9 has status "error"',
+        'itsonetieal/notebookcea612d7e9 has status "complete"',
+        'itsonetieal/notebookcea612d7e9 has status "cancelAcknowledged"',
+    ):
+        bridge = _FakeAutonomousBridge(pending_clips=1)
+        bridge.enqueue_source_video("https://youtube.com/watch?v=recover1111")
+        bridge.set_kaggle_run_lock()
+
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if cmd[:3] == ["kaggle", "kernels", "status"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=terminal_status, stderr="")
+            if cmd[:3] == ["kaggle", "kernels", "push"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="Kernel version pushed", stderr="")
+            raise AssertionError(f"Unexpected subprocess call: {cmd}")
+
+        with (
+            patch("scripts.autonomous_controller.subprocess.run", side_effect=fake_run),
+            patch("scripts.autonomous_controller.send_alert", side_effect=lambda t, m, **kw: alerts.append((t, m))),
+        ):
+            res = run_controller_cycle(settings=settings, bridge=bridge, dry_run=False)
+
+        assert res["kaggle_triggered"] is True
+        assert bridge.lock_cleared_count == 1
+        assert len(calls) == 2  # status checked once, then push
+
+    for busy_status in (
+        'itsonetieal/notebookcea612d7e9 has status "running"',
+        'itsonetieal/notebookcea612d7e9 has status "queued"',
+    ):
+        bridge = _FakeAutonomousBridge(pending_clips=1)
+        bridge.enqueue_source_video("https://youtube.com/watch?v=busy1111111")
+        bridge.set_kaggle_run_lock()
+
+        def fake_busy(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["kaggle", "kernels", "status"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=busy_status, stderr="")
+            raise AssertionError(f"Should not push while busy: {cmd}")
+
+        with patch("scripts.autonomous_controller.subprocess.run", side_effect=fake_busy):
+            res = run_controller_cycle(settings=settings, bridge=bridge, dry_run=False)
+
+        assert res["skipped_reason"] == "kaggle_already_running"
+        assert res["kaggle_triggered"] is False
+        assert bridge.lock_cleared_count == 0
+
+    print("[PASS] (f) Stale lock auto-recovery (error/complete/cancelAcknowledged) & busy guard verified.")
+
+
 def test_metadata_notebooks_workflow_and_url_parser() -> None:
     meta = json.loads((PROJECT_ROOT / "kaggle_kernel" / "kernel-metadata.json").read_text(encoding="utf-8"))
     assert meta["id"] == "itsonetieal/notebookcea612d7e9"
+    assert str(meta["is_private"]).lower() == "true"
     assert str(meta["enable_gpu"]).lower() == "true"
     assert str(meta["enable_internet"]).lower() == "true"
+    assert meta["dataset_sources"] == ["itsonetieal/clipforge-secrets"]
 
-    for nb_path in (
-        PROJECT_ROOT / "kaggle_kernel" / "clipforge_kaggle.ipynb",
-        PROJECT_ROOT / "notebooks" / "clipforge_kaggle.ipynb",
-    ):
+    nb_kaggle_path = PROJECT_ROOT / "kaggle_kernel" / "clipforge_kaggle.ipynb"
+    nb_copy_path = PROJECT_ROOT / "notebooks" / "clipforge_kaggle.ipynb"
+    assert nb_kaggle_path.read_text(encoding="utf-8") == nb_copy_path.read_text(encoding="utf-8")
+
+    for nb_path in (nb_kaggle_path, nb_copy_path):
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         assert nb["nbformat"] == 4
         code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
         assert len(code_cells) == 4
         for idx, cell in enumerate(code_cells, start=1):
             compile("".join(cell["source"]), filename=f"{nb_path.name}:cell_{idx}", mode="exec")
+
+    # Smoke-test Cell 3's KEY=VALUE dataset parser without touching real secrets
+    cell3_src = "".join(
+        [c for c in json.loads(nb_kaggle_path.read_text(encoding="utf-8"))["cells"] if c["cell_type"] == "code"][2]["source"]
+    )
+    prefix = cell3_src.split("env_file = _find_secrets_env_file", 1)[0]
+    ns: dict[str, Any] = {"Path": Path, "os": os}
+    exec(compile(prefix, filename="cell3_helpers", mode="exec"), ns)
+    with tempfile.TemporaryDirectory() as tmp:
+        ds_dir = Path(tmp)
+        sample_env = ds_dir / "clipforge_env.txt"
+        sample_env.write_text(
+            "\n".join(
+                [
+                    "# comment line",
+                    "",
+                    "TEST_CF_A=alpha",
+                    'TEST_CF_B="quoted value"',
+                    "export TEST_CF_C='single=eq'",
+                    "TEST_CF_EMPTY=",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        found = ns["_find_secrets_env_file"](ds_dir)
+        assert found == sample_env
+        try:
+            loaded = ns["_load_env_file"](found)
+            assert loaded == ["TEST_CF_A", "TEST_CF_B", "TEST_CF_C"]
+            assert os.environ["TEST_CF_A"] == "alpha"
+            assert os.environ["TEST_CF_B"] == "quoted value"
+            assert os.environ["TEST_CF_C"] == "single=eq"
+            assert "TEST_CF_EMPTY" not in os.environ
+        finally:
+            for k in ("TEST_CF_A", "TEST_CF_B", "TEST_CF_C"):
+                os.environ.pop(k, None)
+
+        # Fallback to *.env when clipforge_env.txt is absent
+        sample_env.unlink()
+        alt_env = ds_dir / "secrets.env"
+        alt_env.write_text("TEST_CF_ALT=ok\n", encoding="utf-8")
+        assert ns["_find_secrets_env_file"](ds_dir) == alt_env
 
     wf = yaml.safe_load((PROJECT_ROOT / ".github" / "workflows" / "autopost.yml").read_text(encoding="utf-8"))
     triggers = wf.get("on") or wf.get(True)
@@ -336,7 +450,7 @@ def test_metadata_notebooks_workflow_and_url_parser() -> None:
     assert extract_youtube_url("/add https://youtu.be/abc123") == "https://youtu.be/abc123"
     assert extract_youtube_url("Check https://www.youtube.com/watch?v=xyz999.") == "https://www.youtube.com/watch?v=xyz999"
     assert extract_youtube_url("hello world") is None
-    print("[PASS] (e) Kaggle metadata, synced notebooks, workflow cron, and URL parser verified.")
+    print("[PASS] (e) Kaggle metadata, dataset secrets parser, synced notebooks, workflow cron, and URL parser verified.")
 
 
 def main() -> int:
@@ -347,6 +461,7 @@ def main() -> int:
     test_overlap_rejection_against_used_ranges()
     test_exhaustion_transition_to_next_video()
     test_runway_alert_calculation_and_throttling()
+    test_stale_kaggle_lock_auto_recovery()
     test_metadata_notebooks_workflow_and_url_parser()
     print("=" * 72)
     print("All v2 autonomous factory tests PASSED.")

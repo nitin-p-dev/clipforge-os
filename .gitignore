@@ -6,6 +6,7 @@ cookies.txt
 client_secret.json
 client_secrets.json
 token.json
+clipforge_env.txt
 
 # Media Artifacts & Ephemeral Pipeline Workspaces
 *.mp4

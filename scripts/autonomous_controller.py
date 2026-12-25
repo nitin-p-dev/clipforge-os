@@ -50,8 +50,8 @@ def _is_low_queue_alert_throttled(
     return (datetime.now(timezone.utc) - last_dt) < timedelta(hours=cooldown_hours)
 
 
-def _check_kaggle_kernel_busy(kernel_id: str, env: dict[str, str]) -> bool:
-    """Return True if Kaggle CLI reports kernel is currently running or queued."""
+def _get_kaggle_kernel_status(kernel_id: str, env: dict[str, str]) -> tuple[int, str]:
+    """Query Kaggle CLI for kernel status; returns (returncode, combined_output)."""
     proc = subprocess.run(
         ["kaggle", "kernels", "status", kernel_id],
         capture_output=True,
@@ -61,8 +61,32 @@ def _check_kaggle_kernel_busy(kernel_id: str, env: dict[str, str]) -> bool:
         env=env,
         timeout=30,
     )
-    output = f"{proc.stdout}\n{proc.stderr}".lower()
-    return any(tok in output for tok in ("running", "queued"))
+    return proc.returncode, f"{proc.stdout}\n{proc.stderr}".strip()
+
+
+def _is_kaggle_status_busy(status_output: str) -> bool:
+    """Return True if Kaggle kernel status text indicates running or queued."""
+    low = status_output.lower()
+    return any(tok in low for tok in ("running", "queued"))
+
+
+def _is_kaggle_status_terminal(returncode: int, status_output: str) -> bool:
+    """Return True if Kaggle status confirms kernel is no longer running or queued."""
+    low = status_output.lower()
+    if _is_kaggle_status_busy(low):
+        return False
+    if returncode == 0:
+        return True
+    return any(
+        tok in low
+        for tok in ("error", "complete", "cancelacknowledged", "cancelled", "canceled")
+    )
+
+
+def _check_kaggle_kernel_busy(kernel_id: str, env: dict[str, str]) -> bool:
+    """Return True if Kaggle CLI reports kernel is currently running or queued."""
+    _, output = _get_kaggle_kernel_status(kernel_id, env)
+    return _is_kaggle_status_busy(output)
 
 
 def run_controller_cycle(
@@ -139,12 +163,55 @@ def run_controller_cycle(
 
     # 3A. Source videos exist -> trigger Kaggle GPU worker safely
     if sources:
-        if active_bridge.is_kaggle_lock_active(stale_minutes=LOCK_STALE_MINUTES):
-            summary["skipped_reason"] = "kaggle_lock_active"
-            print("[SKIP] kaggle_run_lock is active (< 90 mins). Skipping duplicate push.")
-            return summary
+        has_kaggle_creds = is_configured_value(cfg.kaggle_username) and is_configured_value(
+            cfg.kaggle_key
+        )
+        kaggle_env = os.environ.copy()
+        if has_kaggle_creds:
+            kaggle_env["KAGGLE_USERNAME"] = cfg.kaggle_username or ""
+            kaggle_env["KAGGLE_KEY"] = cfg.kaggle_key or ""
 
-        if not is_configured_value(cfg.kaggle_username) or not is_configured_value(cfg.kaggle_key):
+        kernel_checked_not_busy = False
+        if active_bridge.is_kaggle_lock_active(stale_minutes=LOCK_STALE_MINUTES):
+            if not dry_run and has_kaggle_creds:
+                try:
+                    rc, status_out = _get_kaggle_kernel_status(kernel_id, kaggle_env)
+                except Exception as exc:
+                    summary["skipped_reason"] = "kaggle_lock_active"
+                    print(
+                        f"[SKIP] kaggle_run_lock is active and status check failed ({exc}). "
+                        "Keeping lock."
+                    )
+                    return summary
+
+                if _is_kaggle_status_busy(status_out):
+                    summary["skipped_reason"] = "kaggle_already_running"
+                    print(
+                        f"[SKIP] kaggle_run_lock is active and kernel {kernel_id} is "
+                        "still running or queued."
+                    )
+                    return summary
+
+                if _is_kaggle_status_terminal(rc, status_out):
+                    active_bridge.clear_kaggle_run_lock()
+                    kernel_checked_not_busy = True
+                    brief = status_out.splitlines()[-1][:120] if status_out else f"rc={rc}"
+                    print(
+                        f"[INFO] Cleared stale kaggle_run_lock after terminal kernel status: {brief}"
+                    )
+                else:
+                    summary["skipped_reason"] = "kaggle_lock_active"
+                    print(
+                        f"[SKIP] kaggle_run_lock is active and Kaggle status was inconclusive "
+                        f"(rc={rc}). Keeping lock."
+                    )
+                    return summary
+            else:
+                summary["skipped_reason"] = "kaggle_lock_active"
+                print("[SKIP] kaggle_run_lock is active (< 90 mins). Skipping duplicate push.")
+                return summary
+
+        if not has_kaggle_creds:
             summary["skipped_reason"] = "missing_kaggle_credentials"
             print("[WARN] KAGGLE_USERNAME / KAGGLE_KEY not configured; cannot auto-trigger.")
             return summary
@@ -154,20 +221,19 @@ def run_controller_cycle(
             print(f"[DRY-RUN] Would trigger: kaggle kernels push -p {kernel_dir}")
             return summary
 
-        kaggle_env = os.environ.copy()
-        kaggle_env["KAGGLE_USERNAME"] = cfg.kaggle_username or ""
-        kaggle_env["KAGGLE_KEY"] = cfg.kaggle_key or ""
+        if not kernel_checked_not_busy:
+            try:
+                busy = _check_kaggle_kernel_busy(kernel_id, kaggle_env)
+            except Exception as exc:
+                print(
+                    f"[WARN] Could not check Kaggle kernel status ({exc}); proceeding cautiously."
+                )
+                busy = False
 
-        try:
-            busy = _check_kaggle_kernel_busy(kernel_id, kaggle_env)
-        except Exception as exc:
-            print(f"[WARN] Could not check Kaggle kernel status ({exc}); proceeding cautiously.")
-            busy = False
-
-        if busy:
-            summary["skipped_reason"] = "kaggle_already_running"
-            print(f"[SKIP] Kernel {kernel_id} is already running or queued on Kaggle.")
-            return summary
+            if busy:
+                summary["skipped_reason"] = "kaggle_already_running"
+                print(f"[SKIP] Kernel {kernel_id} is already running or queued on Kaggle.")
+                return summary
 
         active_bridge.set_kaggle_run_lock(
             {"kernel_id": kernel_id, "pending_clips": pending_count}
