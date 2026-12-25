@@ -25,7 +25,10 @@ from core.models import ClipPlan  # noqa: E402
 from core.notifier import extract_youtube_url  # noqa: E402
 from core.renderer import RenderedClip  # noqa: E402
 from core.transcribe import TranscriptResult, TranscriptSegment, WordTimestamp  # noqa: E402
-from publisher.supabase_bridge import SourceVideoRecord  # noqa: E402
+from publisher.facebook_uploader import publish_facebook_reel  # noqa: E402
+from publisher.instagram_uploader import IG_GRAPH_BASE, publish_instagram_reel  # noqa: E402
+from publisher.scheduler_worker import run_scheduler_cycle  # noqa: E402
+from publisher.supabase_bridge import PLATFORM_COLUMN_MAP, QueueRecord, SourceVideoRecord  # noqa: E402
 from run_pipeline import _run_auto_source_pipeline, _make_console  # noqa: E402
 from scripts.autonomous_controller import compute_runway_hours, run_controller_cycle  # noqa: E402
 
@@ -453,6 +456,199 @@ def test_metadata_notebooks_workflow_and_url_parser() -> None:
     print("[PASS] (e) Kaggle metadata, dataset secrets parser, synced notebooks, workflow cron, and URL parser verified.")
 
 
+def test_meta_endpoints_token_normalization_and_skipped_promotion() -> None:
+    import httpx
+
+    assert IG_GRAPH_BASE == "https://graph.facebook.com/v21.0"
+
+    # 1. Verify IG uses graph.facebook.com/v21.0 & strips whitespace/newlines/quotes
+    seen_ig_urls: list[str] = []
+    seen_ig_tokens: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def post(self, url: str, data: Optional[dict[str, Any]] = None, headers: Optional[dict[str, Any]] = None, **kwargs: Any) -> _FakeResp:
+            seen_ig_urls.append(url)
+            if data and "access_token" in data:
+                seen_ig_tokens.append(str(data["access_token"]))
+            if url.endswith("/media"):
+                return _FakeResp(200, {"id": "creation_123"})
+            if url.endswith("/media_publish"):
+                return _FakeResp(200, {"id": "media_999"})
+            if url.endswith("/video_reels") and data and data.get("upload_phase") == "start":
+                return _FakeResp(200, {"video_id": "fbvid_1", "upload_url": "https://rupload.facebook.com/video-upload/v22.0/fbvid_1"})
+            if "rupload.facebook.com" in url:
+                assert headers is not None and headers.get("Authorization") == "OAuth EAA_FB_CLEAN"
+                return _FakeResp(200, {"success": True})
+            if url.endswith("/video_reels") and data and data.get("upload_phase") == "finish":
+                return _FakeResp(200, {"success": True})
+            return _FakeResp(400, {"error": {"message": "unexpected"}})
+
+        def get(self, url: str, params: Optional[dict[str, Any]] = None, **kwargs: Any) -> _FakeResp:
+            seen_ig_urls.append(url)
+            if params and "access_token" in params:
+                seen_ig_tokens.append(str(params["access_token"]))
+            return _FakeResp(200, {"status_code": "FINISHED"})
+
+    fake_ig_token = '  "EAA_IG_SECRET\n_TOKEN"  '
+    fake_fb_token = " 'EAA_FB\n_CLEAN' "
+    cfg = get_settings(reload=True).model_copy(
+        update={
+            "ig_user_id": ' "17841400000000000" ',
+            "ig_access_token": fake_ig_token,
+            "fb_page_id": " '1234567890' ",
+            "fb_page_access_token": fake_fb_token,
+            "enable_instagram": True,
+            "enable_facebook": True,
+            "enable_youtube": False,
+        }
+    )
+    with patch.object(httpx, "Client", _FakeClient):
+        media_id = publish_instagram_reel("https://example.com/v.mp4", "cap", ["#tag"], cfg)
+        fb_id = publish_facebook_reel("https://example.com/v.mp4", "cap", ["#tag"], cfg)
+
+    assert media_id == "media_999" and fb_id == "fbvid_1"
+    assert seen_ig_urls[0] == "https://graph.facebook.com/v21.0/17841400000000000/media"
+    assert seen_ig_urls[1] == "https://graph.facebook.com/v21.0/creation_123"
+    assert seen_ig_urls[2] == "https://graph.facebook.com/v21.0/17841400000000000/media_publish"
+    assert all("graph.instagram.com" not in u for u in seen_ig_urls)
+    assert seen_ig_tokens[:3] == ["EAA_IG_SECRET_TOKEN"] * 3
+
+    # 2. Verify code 190 safe diagnostics never leak the token
+    class _FakeOAuthErrorClient(_FakeClient):
+        def post(self, url: str, data: Optional[dict[str, Any]] = None, headers: Optional[dict[str, Any]] = None, **kwargs: Any) -> _FakeResp:
+            return _FakeResp(
+                400,
+                {
+                    "error": {
+                        "message": "Invalid OAuth access token - Cannot parse access token",
+                        "type": "OAuthException",
+                        "code": 190,
+                    }
+                },
+            )
+
+    with patch.object(httpx, "Client", _FakeOAuthErrorClient):
+        try:
+            publish_instagram_reel("https://example.com/v.mp4", "cap", ["#tag"], cfg)
+            raise AssertionError("Expected RuntimeError on code 190")
+        except RuntimeError as exc:
+            err_msg = str(exc)
+            assert "AUTH_DIAG host=graph.facebook.com" in err_msg
+            assert "token_len=19" in err_msg
+            assert "starts_with_EAA=True" in err_msg
+            assert "has_whitespace_or_quotes=True" in err_msg
+            assert "EAA_IG_SECRET_TOKEN" not in err_msg
+
+    # 3. Verify scheduler promotes previously FB=SKIPPED clip when ENABLE_FACEBOOK=true
+    now = datetime.now(timezone.utc)
+    rec = QueueRecord(
+        id="clip-row-1",
+        source_url="https://youtube.com/watch?v=test",
+        title="Test Reel",
+        caption="desc",
+        hashtags=["#test"],
+        virality_score=90,
+        duration_sec=35.0,
+        storage_path="jobs/j1/clip_01.mp4",
+        public_video_url="https://example.com/clip_01.mp4",
+        scheduled_at=now - timedelta(minutes=5),
+        ig_status="PENDING",
+        yt_status="SKIPPED",
+        fb_status="SKIPPED",
+        retry_count=0,
+        created_at=now - timedelta(hours=1),
+    )
+
+    class _FakeSchedulerBridge:
+        def __init__(self, row: QueueRecord) -> None:
+            self.row = row
+            self.cleaned = False
+
+        def fetch_due_clips(self, limit: int = 1, max_retries: int = 3) -> list[QueueRecord]:
+            return [self.row]
+
+        def fetch_clip_by_id(self, clip_id: str) -> Optional[QueueRecord]:
+            return self.row
+
+        def count_published_today(self, platform: str) -> int:
+            return 0
+
+        def update_clip_status(
+            self,
+            clip_id: str,
+            platform: str,
+            status: str,
+            remote_id: Optional[str] = None,
+            error_message: Optional[str] = None,
+            increment_retry: bool = False,
+        ) -> QueueRecord:
+            status_col, id_col = PLATFORM_COLUMN_MAP[platform]  # type: ignore[index]
+            updates: dict[str, Any] = {status_col: status}
+            if remote_id:
+                updates[id_col] = remote_id
+            if increment_retry:
+                updates["retry_count"] = self.row.retry_count + 1
+            self.row = self.row.model_copy(update=updates)
+            return self.row
+
+        def cleanup_storage_if_complete(self, clip_row: QueueRecord) -> bool:
+            if any(s == "PENDING" for s in (clip_row.ig_status, clip_row.yt_status, clip_row.fb_status)):
+                return False
+            self.cleaned = True
+            return True
+
+    fake_bridge = _FakeSchedulerBridge(rec)
+    summary = run_scheduler_cycle(
+        settings=cfg,
+        dry_run=False,
+        max_per_run=1,
+        bridge=fake_bridge,  # type: ignore[arg-type]
+        publisher_overrides={
+            "instagram": lambda _r, _c: "ig_101",
+            "facebook": lambda _r, _c: "fb_202",
+        },
+    )
+    assert summary["published"]["clip-row-1"] == {"instagram": "ig_101", "facebook": "fb_202"}
+    assert fake_bridge.row.ig_status == "PUBLISHED"
+    assert fake_bridge.row.fb_status == "PUBLISHED"
+    assert fake_bridge.cleaned is True
+
+    # Completed row (no PENDING columns) must NOT re-promote SKIPPED platforms
+    done_row = rec.model_copy(update={"ig_status": "PUBLISHED", "yt_status": "SKIPPED", "fb_status": "SKIPPED"})
+    done_bridge = _FakeSchedulerBridge(done_row)
+    summary_done = run_scheduler_cycle(
+        settings=cfg,
+        dry_run=False,
+        max_per_run=1,
+        bridge=done_bridge,  # type: ignore[arg-type]
+        target_clip_id="clip-row-1",
+        publisher_overrides={
+            "instagram": lambda _r, _c: (_ for _ in ()).throw(AssertionError("Should not re-post IG")),
+            "facebook": lambda _r, _c: (_ for _ in ()).throw(AssertionError("Should not reopen completed row")),
+        },
+    )
+    assert summary_done["published"] == {}
+    print("[PASS] (g) Meta v21.0 endpoint, token normalization, safe code 190 diag, and SKIPPED promotion verified.")
+
+
 def main() -> int:
     print("=" * 72)
     print("ClipForge-OS v2 Autonomous Factory Verification Suite")
@@ -463,6 +659,7 @@ def main() -> int:
     test_runway_alert_calculation_and_throttling()
     test_stale_kaggle_lock_auto_recovery()
     test_metadata_notebooks_workflow_and_url_parser()
+    test_meta_endpoints_token_normalization_and_skipped_promotion()
     print("=" * 72)
     print("All v2 autonomous factory tests PASSED.")
     return 0

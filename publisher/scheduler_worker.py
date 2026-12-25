@@ -119,10 +119,22 @@ def run_scheduler_cycle(
     for clip in due_clips:
         print(f"\n[CLIP] {clip.id} | '{clip.title}' | retry_count={clip.retry_count}")
         current_row = clip
+        # Capture whether storage is guaranteed live before platforms run in this cycle.
+        clip_had_active_pending = any(
+            getattr(clip, status_col) == "PENDING"
+            for status_col, _ in PLATFORM_COLUMN_MAP.values()
+        )
 
         for platform_raw in enabled_platforms:
             platform: PlatformName = platform_raw  # type: ignore[assignment]
-            if _platform_status(current_row, platform) != "PENDING":
+            plat_status = _platform_status(current_row, platform)
+            if plat_status == "PENDING":
+                pass
+            elif plat_status == "SKIPPED" and clip_had_active_pending:
+                print(
+                    f"  [INFO] {platform} is enabled; promoting previously SKIPPED clip {current_row.id}."
+                )
+            else:
                 continue
 
             if daily_counts[platform] >= cfg.max_daily_posts_per_platform:

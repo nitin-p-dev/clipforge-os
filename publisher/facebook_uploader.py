@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 
@@ -18,10 +21,67 @@ def _format_description(description: str, hashtags: list[str], max_len: int = 22
     return full[:max_len]
 
 
-def _redact(text: str, secret: str) -> str:
+def _normalize_meta_value(raw: str) -> tuple[str, bool]:
+    """Strip whitespace, newlines, and surrounding quotes; return (clean, had_ws_or_quotes)."""
+    had_ws_or_quotes = (
+        any(ch.isspace() for ch in raw)
+        or raw.startswith(('"', "'"))
+        or raw.endswith(('"', "'"))
+    )
+    clean = raw.strip()
+    while len(clean) >= 2 and clean[0] == clean[-1] and clean[0] in ('"', "'"):
+        clean = clean[1:-1].strip()
+    clean = clean.strip("\"'")
+    clean = "".join(clean.split())
+    return clean, had_ws_or_quotes
+
+
+def _resolve_raw_and_clean(setting_value: str, env_name: str) -> tuple[str, bool]:
+    clean, had_ws_or_quotes = _normalize_meta_value(setting_value)
+    env_raw = os.getenv(env_name)
+    if env_raw is not None:
+        env_clean, env_had = _normalize_meta_value(env_raw)
+        if env_clean == clean:
+            had_ws_or_quotes = had_ws_or_quotes or env_had
+    return clean, had_ws_or_quotes
+
+
+def _is_meta_oauth_error(resp_text: str) -> bool:
+    try:
+        payload = json.loads(resp_text)
+        err = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(err, dict):
+            if err.get("code") == 190:
+                return True
+            if str(err.get("type") or "").lower() == "oauthexception":
+                return True
+    except Exception:
+        pass
+    low = resp_text.lower()
+    return "oauthexception" in low or '"code":190' in low or '"code": 190' in low
+
+
+def _auth_diag_suffix(
+    resp_text: str,
+    clean_token: str,
+    had_ws_or_quotes: bool,
+    api_base: str,
+) -> str:
+    if not _is_meta_oauth_error(resp_text):
+        return ""
+    host = urlparse(api_base).netloc or api_base
+    return (
+        f" [AUTH_DIAG host={host} token_len={len(clean_token)} "
+        f"starts_with_EAA={clean_token.startswith('EAA')} "
+        f"has_whitespace_or_quotes={had_ws_or_quotes}]"
+    )
+
+
+def _redact(text: str, *secrets: str) -> str:
     clean = text.strip().replace("\n", " ")[:300]
-    if secret and secret in clean:
-        clean = clean.replace(secret, "[REDACTED]")
+    for secret in secrets:
+        if secret and secret in clean:
+            clean = clean.replace(secret, "[REDACTED]")
     return clean
 
 
@@ -40,8 +100,15 @@ def publish_facebook_reel(
         )
 
     assert settings.fb_page_id is not None and settings.fb_page_access_token is not None
-    page_id = settings.fb_page_id
-    access_token = settings.fb_page_access_token
+    raw_token = settings.fb_page_access_token
+    page_id, _ = _resolve_raw_and_clean(settings.fb_page_id, "FB_PAGE_ID")
+    access_token, token_had_ws_or_quotes = _resolve_raw_and_clean(
+        raw_token, "FB_PAGE_ACCESS_TOKEN"
+    )
+    if not page_id or not access_token:
+        raise ValueError(
+            "FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN must be non-empty after normalization."
+        )
     reels_endpoint = f"{FB_GRAPH_BASE}/{page_id}/video_reels"
     full_description = _format_description(description, hashtags)
     source_str = str(video_source).strip()
@@ -57,9 +124,12 @@ def publish_facebook_reel(
             },
         )
         if start_resp.status_code >= 400:
+            diag = _auth_diag_suffix(
+                start_resp.text, access_token, token_had_ws_or_quotes, FB_GRAPH_BASE
+            )
             raise RuntimeError(
                 f"Facebook Reels start failed (HTTP {start_resp.status_code}): "
-                f"{_redact(start_resp.text, access_token)}"
+                f"{_redact(start_resp.text, raw_token, access_token)}{diag}"
             )
         start_data = start_resp.json()
         video_id = str(start_data.get("video_id") or "").strip()
@@ -95,9 +165,12 @@ def publish_facebook_reel(
                 content=payload,
             )
         if upload_resp.status_code >= 400:
+            diag = _auth_diag_suffix(
+                upload_resp.text, access_token, token_had_ws_or_quotes, upload_url
+            )
             raise RuntimeError(
                 f"Facebook Reels upload failed (HTTP {upload_resp.status_code}): "
-                f"{_redact(upload_resp.text, access_token)}"
+                f"{_redact(upload_resp.text, raw_token, access_token)}{diag}"
             )
 
         # Step 3: Finish & publish Reel
@@ -112,8 +185,11 @@ def publish_facebook_reel(
             },
         )
         if finish_resp.status_code >= 400:
+            diag = _auth_diag_suffix(
+                finish_resp.text, access_token, token_had_ws_or_quotes, FB_GRAPH_BASE
+            )
             raise RuntimeError(
                 f"Facebook Reels finish failed (HTTP {finish_resp.status_code}): "
-                f"{_redact(finish_resp.text, access_token)}"
+                f"{_redact(finish_resp.text, raw_token, access_token)}{diag}"
             )
         return video_id
