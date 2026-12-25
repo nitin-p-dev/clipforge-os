@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 150" width="1200" height="150" role="img" aria-label="ClipForge-OS Key Metrics: $0/Month Infrastructure, 3 Platforms, T4x2 GPU Rendering, 24/7 Hands-Free Loop">
+  <title>ClipForge-OS Key Metrics</title>
+  <defs>
+    <linearGradient id="m-card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="m-gloss" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="m-shadow" x="-10%" y="-15%" width="125%" height="155%">
+      <feDropShadow dx="4" dy="8" stdDeviation="6" flood-color="#020617" flood-opacity="0.48"/>
+    </filter>
+  </defs>
+
+  <!-- CARD 1: $0 / Month Infrastructure (Amber) -->
+  <g transform="translate(12, 16)" filter="url(#m-shadow)">
+    <!-- 3D extruded depth faces -->
+    <polygon points="270,8 280,0 280,104 270,112" fill="#92400E" opacity="0.88"/>
+    <polygon points="10,112 270,112 280,104 20,104" fill="#451A03" opacity="0.9"/>
+    <!-- Main face -->
+    <rect x="0" y="8" width="270" height="104" rx="12" fill="url(#m-card)" stroke="#F59E0B" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="0" y="8" width="270" height="104" rx="12" fill="url(#m-gloss)"/>
+    <rect x="0" y="8" width="270" height="4.5" rx="2" fill="#F59E0B"/>
+    <!-- Icon chip -->
+    <rect x="18" y="34" width="46" height="46" rx="11" fill="#F59E0B" fill-opacity="0.16" stroke="#F59E0B" stroke-opacity="0.45"/>
+    <text x="41" y="65" text-anchor="middle" fill="#FBBF24" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="800">$</text>
+    <!-- Copy -->
+    <text x="78" y="57" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="25" font-weight="800" letter-spacing="-0.6">$0 / Month</text>
+    <text x="78" y="79" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Infrastructure Cost</text>
+    <text x="78" y="96" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">100% Free-Tier Stack</text>
+    <!-- Live pulse dot -->
+    <circle cx="249" cy="28" r="3.8" fill="#FBBF24">
+      <animate attributeName="opacity" values="1;0.3;1" dur="2.4s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+
+  <!-- CARD 2: 3 Platforms (Emerald) -->
+  <g transform="translate(310, 16)" filter="url(#m-shadow)">
+    <polygon points="270,8 280,0 280,104 270,112" fill="#047857" opacity="0.88"/>
+    <polygon points="10,112 270,112 280,104 20,104" fill="#022C22" opacity="0.9"/>
+    <rect x="0" y="8" width="270" height="104" rx="12" fill="url(#m-card)" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="0" y="8" width="270" height="104" rx="12" fill="url(#m-gloss)"/>
+    <rect x="0" y="8" width="270" height="4.5" rx="2" fill="#10B981"/>
+    <rect x="18" y="34" width="46" height="46" rx="11" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45"/>
+    <circle cx="41" cy="57" r="4" fill="#34D399"/>
+    <path d="M32 49 A11 11 0 0 0 32 65 M50 49 A11 11 0 0 1 50 65" fill="none" stroke="#34D399" stroke-width="2.2" stroke-linecap="round"/>
+    <text x="78" y="57" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="25" font-weight="800" letter-spacing="-0.6">3 Platforms</text>
+    <text x="78" y="79" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">YT · IG · FB Reels</text>
+    <text x="78" y="96" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">Independent Retry Queue</text>
+    <circle cx="249" cy="28" r="3.8" fill="#34D399">
+      <animate attributeName="opacity" values="0.3;1;0.3" dur="2.2s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+
+  <!-- CARD 3: T4 × 2 GPU (Coral) -->
+  <g transform="translate(608, 16)" filter="url(#m-shadow)">
+    <polygon points="270,8 280,0 280,104 270,112" fill="#C2410C" opacity="0.88"/>
+    <polygon points="10,112 270,112 280,104 20,104" fill="#431407" opacity="0.9"/>
+    <rect x="0" y="8" width="270" height="104" rx="12" fill="url(#m-card)" stroke="#F97316" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="0" y="8" width="270" height="104" rx="12" fill="url(#m-gloss)"/>
+    <rect x="0" y="8" width="270" height="4.5" rx="2" fill="#F97316"/>
+    <rect x="18" y="34" width="46" height="46" rx="11" fill="#F97316" fill-opacity="0.16" stroke="#F97316" stroke-opacity="0.45"/>
+    <rect x="30" y="46" width="22" height="22" rx="4" fill="none" stroke="#FB923C" stroke-width="2.2"/>
+    <rect x="36" y="52" width="10" height="10" rx="1.5" fill="#FB923C"/>
+    <text x="78" y="57" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="25" font-weight="800" letter-spacing="-0.6">T4 × 2 GPU</text>
+    <text x="78" y="79" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Cloud Rendering</text>
+    <text x="78" y="96" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">h264_nvenc · ≤44 MB Cap</text>
+    <circle cx="249" cy="28" r="3.8" fill="#FB923C">
+      <animate attributeName="opacity" values="1;0.25;1" dur="2.0s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+
+  <!-- CARD 4: 24/7 Hands-Free Loop (Sage) -->
+  <g transform="translate(906, 16)" filter="url(#m-shadow)">
+    <polygon points="270,8 280,0 280,104 270,112" fill="#059669" opacity="0.88"/>
+    <polygon points="10,112 270,112 280,104 20,104" fill="#064E3B" opacity="0.9"/>
+    <rect x="0" y="8" width="270" height="104" rx="12" fill="url(#m-card)" stroke="#34D399" stroke-opacity="0.55" stroke-width="1.2"/>
+    <rect x="0" y="8" width="270" height="104" rx="12" fill="url(#m-gloss)"/>
+    <rect x="0" y="8" width="270" height="4.5" rx="2" fill="#34D399"/>
+    <rect x="18" y="34" width="46" height="46" rx="11" fill="#34D399" fill-opacity="0.16" stroke="#34D399" stroke-opacity="0.45"/>
+    <path d="M51 54 A10 10 0 1 0 49 63" fill="none" stroke="#6EE7B7" stroke-width="2.4" stroke-linecap="round"/>
+    <polygon points="50,48 54,56 46,55" fill="#6EE7B7"/>
+    <text x="78" y="57" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="25" font-weight="800" letter-spacing="-0.6">24/7</text>
+    <text x="78" y="79" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Hands-Free Loop</text>
+    <text x="78" y="96" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">FIFO + Auto-Refill Cron</text>
+    <circle cx="249" cy="28" r="3.8" fill="#6EE7B7">
+      <animate attributeName="opacity" values="0.35;1;0.35" dur="2.6s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+</svg>

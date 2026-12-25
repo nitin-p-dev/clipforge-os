@@ -1,0 +1,325 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="ClipForge-OS 3-Tier 3D Isometric System Architecture">
+  <title>ClipForge-OS 3-Tier 3D Isometric System Architecture</title>
+  <defs>
+    <linearGradient id="ar-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#172033"/>
+    </linearGradient>
+    <radialGradient id="ar-glow-1" cx="15%" cy="18%" r="42%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ar-glow-2" cx="82%" cy="55%" r="44%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ar-glow-3" cx="28%" cy="88%" r="42%">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ar-frame" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.5"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0.5"/>
+    </linearGradient>
+    <linearGradient id="ar-card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E293B" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#111827" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="ar-deck" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1E293B" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="ar-loop" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="50%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <filter id="ar-shadow" x="-10%" y="-15%" width="125%" height="145%">
+      <feDropShadow dx="4" dy="7" stdDeviation="5" flood-color="#020617" flood-opacity="0.58"/>
+    </filter>
+    <filter id="ar-glow-dot" x="-80%" y="-80%" width="260%" height="260%">
+      <feGaussianBlur stdDeviation="2.8" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="ar-clip">
+      <rect x="1" y="1" width="1198" height="478" rx="18"/>
+    </clipPath>
+    <path id="ar-fb-loop" d="M 1032 396 L 1112 396 Q 1128 396 1128 380 L 1128 134 Q 1128 118 1112 118 L 1032 118"/>
+  </defs>
+
+  <g clip-path="url(#ar-clip)">
+    <!-- Canvas -->
+    <rect x="0" y="0" width="1200" height="480" fill="url(#ar-bg)"/>
+    <rect x="0" y="0" width="1200" height="480" fill="url(#ar-glow-1)"/>
+    <rect x="0" y="0" width="1200" height="480" fill="url(#ar-glow-2)"/>
+    <rect x="0" y="0" width="1200" height="480" fill="url(#ar-glow-3)"/>
+
+    <!-- Subtle background dot matrix -->
+    <g fill="#475569" opacity="0.22">
+      <circle cx="48" cy="96" r="1.2"/><circle cx="108" cy="96" r="1.2"/><circle cx="1152" cy="96" r="1.2"/>
+      <circle cx="48" cy="240" r="1.2"/><circle cx="1152" cy="240" r="1.2"/>
+      <circle cx="48" cy="390" r="1.2"/><circle cx="1152" cy="390" r="1.2"/>
+    </g>
+
+    <!-- Header Row -->
+    <g transform="translate(36, 26)">
+      <text x="0" y="18" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="800" letter-spacing="-0.2">3-Tier Autonomous System Architecture</text>
+      <text x="0" y="36" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11">Control Plane  →  Dual-T4 GPU Compute  →  Storage, Distribution &amp; Cleanup</text>
+
+      <!-- Legend Pills -->
+      <g transform="translate(744, 6)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="700">
+        <rect x="0" y="0" width="114" height="24" rx="12" fill="#1E293B" stroke="#F59E0B" stroke-opacity="0.6"/>
+        <circle cx="14" cy="12" r="4" fill="#F59E0B"/>
+        <text x="24" y="16" fill="#FDE68A">Control Layer</text>
+
+        <rect x="124" y="0" width="118" height="24" rx="12" fill="#1E293B" stroke="#F97316" stroke-opacity="0.6"/>
+        <circle cx="138" cy="12" r="4" fill="#F97316"/>
+        <text x="148" y="16" fill="#FDBA74">GPU Compute</text>
+
+        <rect x="252" y="0" width="132" height="24" rx="12" fill="#1E293B" stroke="#10B981" stroke-opacity="0.6"/>
+        <circle cx="266" cy="12" r="4" fill="#10B981"/>
+        <text x="276" y="16" fill="#6EE7B7">Storage &amp; Post</text>
+      </g>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- TIER 1: Control & Trigger Layer (Amber #F59E0B)                  -->
+    <!-- ================================================================ -->
+    <g transform="translate(36, 74)">
+      <!-- 3D Extruded Deck Base -->
+      <polygon points="8,10 996,10 1004,0 16,0" fill="#273449" opacity="0.55"/>
+      <polygon points="996,10 1004,0 1004,92 996,102" fill="#0B1120" stroke="#F59E0B" stroke-opacity="0.35"/>
+      <rect x="0" y="10" width="996" height="92" rx="10" fill="url(#ar-deck)" stroke="#F59E0B" stroke-opacity="0.48" stroke-width="1.2"/>
+      <!-- Left tier badge ribbon -->
+      <rect x="0" y="10" width="6" height="92" rx="3" fill="#F59E0B"/>
+      <text x="20" y="34" fill="#FBBF24" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="1.2">TIER 01</text>
+      <text x="20" y="54" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800">Control &amp; Trigger</text>
+      <text x="20" y="72" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Zero-server intake &amp; cron</text>
+      <rect x="20" y="80" width="84" height="16" rx="8" fill="#78350F" fill-opacity="0.55"/>
+      <text x="62" y="91" text-anchor="middle" fill="#FDE68A" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="700">2H CRON LOOP</text>
+
+      <!-- 3D Card 1: Telegram Bot -->
+      <g transform="translate(182, 20)" filter="url(#ar-shadow)">
+        <polygon points="244,4 252,0 252,66 244,70" fill="#78350F" opacity="0.85"/>
+        <polygon points="4,70 244,70 252,66 12,66" fill="#451A03" opacity="0.85"/>
+        <rect x="0" y="4" width="244" height="66" rx="8" fill="url(#ar-card)" stroke="#F59E0B" stroke-opacity="0.55"/>
+        <rect x="0" y="4" width="244" height="3.5" rx="1.5" fill="#F59E0B"/>
+        <rect x="14" y="18" width="32" height="32" rx="8" fill="#F59E0B" fill-opacity="0.16" stroke="#F59E0B" stroke-opacity="0.45"/>
+        <path d="M22 34 L38 28 L34 40 L30 35 Z" fill="#FBBF24"/>
+        <text x="56" y="30" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Telegram Bot</text>
+        <text x="56" y="47" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">/add &lt;url&gt;  ·  /status</text>
+        <text x="56" y="61" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Chat-ID locked FIFO intake</text>
+        <circle cx="228" cy="19" r="3" fill="#FBBF24"><animate attributeName="opacity" values="1;0.3;1" dur="2.4s" repeatCount="indefinite"/></circle>
+      </g>
+
+      <!-- Arrow 1→2 -->
+      <path d="M 438 56 L 456 56" stroke="#F59E0B" stroke-width="2" stroke-dasharray="4 3"/>
+
+      <!-- 3D Card 2: GitHub Actions -->
+      <g transform="translate(460, 20)" filter="url(#ar-shadow)">
+        <polygon points="244,4 252,0 252,66 244,70" fill="#78350F" opacity="0.85"/>
+        <polygon points="4,70 244,70 252,66 12,66" fill="#451A03" opacity="0.85"/>
+        <rect x="0" y="4" width="244" height="66" rx="8" fill="url(#ar-card)" stroke="#F59E0B" stroke-opacity="0.55"/>
+        <rect x="0" y="4" width="244" height="3.5" rx="1.5" fill="#F59E0B"/>
+        <rect x="14" y="18" width="32" height="32" rx="8" fill="#F59E0B" fill-opacity="0.16" stroke="#F59E0B" stroke-opacity="0.45"/>
+        <circle cx="30" cy="34" r="8" fill="none" stroke="#FBBF24" stroke-width="2"/>
+        <path d="M30 29 L30 34 L34 36" fill="none" stroke="#FBBF24" stroke-width="2" stroke-linecap="round"/>
+        <text x="56" y="30" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">GitHub Actions Cron</text>
+        <text x="56" y="47" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">0 */2 * * *  ·  autopost.yml</text>
+        <text x="56" y="61" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Lightweight &lt;20s CI worker</text>
+        <circle cx="228" cy="19" r="3" fill="#34D399"><animate attributeName="opacity" values="0.35;1;0.35" dur="2.0s" repeatCount="indefinite"/></circle>
+      </g>
+
+      <!-- Arrow 2→3 -->
+      <path d="M 716 56 L 734 56" stroke="#F59E0B" stroke-width="2" stroke-dasharray="4 3"/>
+
+      <!-- 3D Card 3: Self-Healing Lock -->
+      <g transform="translate(738, 20)" filter="url(#ar-shadow)">
+        <polygon points="236,4 244,0 244,66 236,70" fill="#78350F" opacity="0.85"/>
+        <polygon points="4,70 236,70 244,66 12,66" fill="#451A03" opacity="0.85"/>
+        <rect x="0" y="4" width="236" height="66" rx="8" fill="url(#ar-card)" stroke="#F59E0B" stroke-opacity="0.55"/>
+        <rect x="0" y="4" width="236" height="3.5" rx="1.5" fill="#F59E0B"/>
+        <rect x="14" y="18" width="32" height="32" rx="8" fill="#F59E0B" fill-opacity="0.16" stroke="#F59E0B" stroke-opacity="0.45"/>
+        <path d="M30 25 L38 29 L38 36 C38 40 34 43 30 44 C26 43 22 40 22 36 L22 29 Z" fill="none" stroke="#FBBF24" stroke-width="2"/>
+        <path d="M27 34 L29.5 36.5 L34 31.5" fill="none" stroke="#FBBF24" stroke-width="2" stroke-linecap="round"/>
+        <text x="56" y="30" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Self-Healing Lock</text>
+        <text x="56" y="47" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">kaggle kernels status</text>
+        <text x="56" y="61" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Auto-clears failed / stale locks</text>
+        <circle cx="220" cy="19" r="3" fill="#FBBF24"><animate attributeName="opacity" values="1;0.35;1" dur="2.8s" repeatCount="indefinite"/></circle>
+      </g>
+    </g>
+
+    <!-- Connector Beam: TIER 1 → TIER 2 -->
+    <g>
+      <line x1="534" y1="176" x2="534" y2="210" stroke="#F97316" stroke-width="2.5" stroke-dasharray="4 3" opacity="0.85"/>
+      <polygon points="528,205 540,205 534,214" fill="#F97316"/>
+      <circle cx="534" cy="180" r="3.6" fill="#FDE68A" filter="url(#ar-glow-dot)">
+        <animate attributeName="cy" values="178;206;178" dur="1.7s" repeatCount="indefinite"/>
+      </circle>
+      <rect x="548" y="182" width="186" height="20" rx="10" fill="#1E293B" stroke="#F97316" stroke-opacity="0.5"/>
+      <text x="641" y="195.5" text-anchor="middle" fill="#FDBA74" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">kaggle kernels push (CLI)</text>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- TIER 2: Compute & AI Render Layer (Coral #F97316)                -->
+    <!-- ================================================================ -->
+    <g transform="translate(36, 206)">
+      <polygon points="8,10 996,10 1004,0 16,0" fill="#273449" opacity="0.55"/>
+      <polygon points="996,10 1004,0 1004,96 996,106" fill="#0B1120" stroke="#F97316" stroke-opacity="0.35"/>
+      <rect x="0" y="10" width="996" height="96" rx="10" fill="url(#ar-deck)" stroke="#F97316" stroke-opacity="0.52" stroke-width="1.2"/>
+      <rect x="0" y="10" width="6" height="96" rx="3" fill="#F97316"/>
+      <text x="20" y="36" fill="#FB923C" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="1.2">TIER 02</text>
+      <text x="20" y="56" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800">Compute &amp; Render</text>
+      <text x="20" y="74" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Zero local GPU load</text>
+      <rect x="20" y="82" width="96" height="16" rx="8" fill="#7C2D12" fill-opacity="0.6"/>
+      <text x="68" y="93" text-anchor="middle" fill="#FDBA74" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="700">HEADLESS T4×2</text>
+
+      <!-- 3D Card 1: Kaggle Dual-T4 -->
+      <g transform="translate(182, 22)" filter="url(#ar-shadow)">
+        <polygon points="244,4 252,0 252,68 244,72" fill="#9A3412" opacity="0.85"/>
+        <polygon points="4,72 244,72 252,68 12,68" fill="#431407" opacity="0.85"/>
+        <rect x="0" y="4" width="244" height="68" rx="8" fill="url(#ar-card)" stroke="#F97316" stroke-opacity="0.6"/>
+        <rect x="0" y="4" width="244" height="3.5" rx="1.5" fill="#F97316"/>
+        <rect x="14" y="19" width="32" height="32" rx="8" fill="#F97316" fill-opacity="0.16" stroke="#F97316" stroke-opacity="0.45"/>
+        <rect x="22" y="27" width="16" height="16" rx="3" fill="none" stroke="#FB923C" stroke-width="2"/>
+        <rect x="26" y="31" width="8" height="8" rx="1" fill="#FB923C"/>
+        <text x="56" y="31" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Kaggle Dual-T4 GPU</text>
+        <text x="56" y="48" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">h264_nvenc · libx264 fallback</text>
+        <text x="56" y="62" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Adaptive bitrate ≤44 MB cap</text>
+        <circle cx="228" cy="19" r="3" fill="#FB923C"><animate attributeName="opacity" values="1;0.25;1" dur="1.9s" repeatCount="indefinite"/></circle>
+      </g>
+
+      <path d="M 438 58 L 456 58" stroke="#F97316" stroke-width="2" stroke-dasharray="4 3"/>
+
+      <!-- 3D Card 2: Private Secrets Dataset -->
+      <g transform="translate(460, 22)" filter="url(#ar-shadow)">
+        <polygon points="244,4 252,0 252,68 244,72" fill="#9A3412" opacity="0.85"/>
+        <polygon points="4,72 244,72 252,68 12,68" fill="#431407" opacity="0.85"/>
+        <rect x="0" y="4" width="244" height="68" rx="8" fill="url(#ar-card)" stroke="#F97316" stroke-opacity="0.6"/>
+        <rect x="0" y="4" width="244" height="3.5" rx="1.5" fill="#F97316"/>
+        <rect x="14" y="19" width="32" height="32" rx="8" fill="#F97316" fill-opacity="0.16" stroke="#F97316" stroke-opacity="0.45"/>
+        <rect x="23" y="34" width="14" height="10" rx="2" fill="#FB923C"/>
+        <path d="M26 34 L26 30 A4 4 0 0 1 34 30 L34 34" fill="none" stroke="#FB923C" stroke-width="2"/>
+        <text x="56" y="31" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Private Secrets Dataset</text>
+        <text x="56" y="48" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10">KEY=VALUE runtime mount</text>
+        <text x="56" y="62" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Logs key names only (0 leaks)</text>
+        <circle cx="228" cy="19" r="3" fill="#34D399"><animate attributeName="opacity" values="0.4;1;0.4" dur="2.3s" repeatCount="indefinite"/></circle>
+      </g>
+
+      <path d="M 716 58 L 734 58" stroke="#F97316" stroke-width="2" stroke-dasharray="4 3"/>
+
+      <!-- 3D Card 3: AI Transform Pipeline -->
+      <g transform="translate(738, 22)" filter="url(#ar-shadow)">
+        <polygon points="236,4 244,0 244,68 236,72" fill="#9A3412" opacity="0.85"/>
+        <polygon points="4,72 236,72 244,68 12,68" fill="#431407" opacity="0.85"/>
+        <rect x="0" y="4" width="236" height="68" rx="8" fill="url(#ar-card)" stroke="#F97316" stroke-opacity="0.6"/>
+        <rect x="0" y="4" width="236" height="3.5" rx="1.5" fill="#F97316"/>
+        <rect x="14" y="19" width="32" height="32" rx="8" fill="#F97316" fill-opacity="0.16" stroke="#F97316" stroke-opacity="0.45"/>
+        <polygon points="26,27 40,35 26,43" fill="#FB923C"/>
+        <text x="56" y="31" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">AI Transform Engine</text>
+        <text x="56" y="48" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.6">Whisper · Gemini · Pixabay</text>
+        <text x="56" y="62" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Face-crop · ASS · Sidechain BGM</text>
+        <circle cx="220" cy="19" r="3" fill="#FB923C"><animate attributeName="opacity" values="1;0.3;1" dur="2.1s" repeatCount="indefinite"/></circle>
+      </g>
+    </g>
+
+    <!-- Connector Beam: TIER 2 → TIER 3 -->
+    <g>
+      <line x1="534" y1="312" x2="534" y2="346" stroke="#10B981" stroke-width="2.5" stroke-dasharray="4 3" opacity="0.85"/>
+      <polygon points="528,341 540,341 534,350" fill="#10B981"/>
+      <circle cx="534" cy="316" r="3.6" fill="#6EE7B7" filter="url(#ar-glow-dot)">
+        <animate attributeName="cy" values="314;342;314" dur="1.8s" begin="0.5s" repeatCount="indefinite"/>
+      </circle>
+      <rect x="548" y="318" width="218" height="20" rx="10" fill="#1E293B" stroke="#10B981" stroke-opacity="0.5"/>
+      <text x="657" y="331.5" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">1080×1920 MP4 + used_ranges</text>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- TIER 3: Storage & Distribution Layer (Emerald #10B981)           -->
+    <!-- ================================================================ -->
+    <g transform="translate(36, 342)">
+      <polygon points="8,10 996,10 1004,0 16,0" fill="#273449" opacity="0.55"/>
+      <polygon points="996,10 1004,0 1004,96 996,106" fill="#0B1120" stroke="#10B981" stroke-opacity="0.35"/>
+      <rect x="0" y="10" width="996" height="96" rx="10" fill="url(#ar-deck)" stroke="#10B981" stroke-opacity="0.52" stroke-width="1.2"/>
+      <rect x="0" y="10" width="6" height="96" rx="3" fill="#10B981"/>
+      <text x="20" y="36" fill="#34D399" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="1.2">TIER 03</text>
+      <text x="20" y="56" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800">Storage &amp; Delivery</text>
+      <text x="20" y="74" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">1 GB free-tier guarded</text>
+      <rect x="20" y="82" width="98" height="16" rx="8" fill="#065F46" fill-opacity="0.6"/>
+      <text x="69" y="93" text-anchor="middle" fill="#A7F3D0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="700">AUTO-CLEANUP</text>
+
+      <!-- 3D Card 1: Supabase FIFO Queue -->
+      <g transform="translate(182, 22)" filter="url(#ar-shadow)">
+        <polygon points="244,4 252,0 252,68 244,72" fill="#047857" opacity="0.85"/>
+        <polygon points="4,72 244,72 252,68 12,68" fill="#022C22" opacity="0.85"/>
+        <rect x="0" y="4" width="244" height="68" rx="8" fill="url(#ar-card)" stroke="#10B981" stroke-opacity="0.6"/>
+        <rect x="0" y="4" width="244" height="3.5" rx="1.5" fill="#10B981"/>
+        <rect x="14" y="19" width="32" height="32" rx="8" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45"/>
+        <ellipse cx="30" cy="29" rx="8" ry="3" fill="none" stroke="#34D399" stroke-width="1.8"/>
+        <path d="M22 29 L22 39 Q30 43 38 39 L38 29" fill="none" stroke="#34D399" stroke-width="1.8"/>
+        <text x="56" y="31" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Supabase FIFO Queue</text>
+        <text x="56" y="48" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.6">source_videos · clips_queue</text>
+        <text x="56" y="62" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Public clips temp bucket</text>
+        <circle cx="228" cy="19" r="3" fill="#34D399"><animate attributeName="opacity" values="1;0.3;1" dur="2.2s" repeatCount="indefinite"/></circle>
+      </g>
+
+      <path d="M 438 58 L 456 58" stroke="#10B981" stroke-width="2" stroke-dasharray="4 3"/>
+
+      <!-- 3D Card 2: Multi-Platform Publishers -->
+      <g transform="translate(460, 22)" filter="url(#ar-shadow)">
+        <polygon points="244,4 252,0 252,68 244,72" fill="#047857" opacity="0.85"/>
+        <polygon points="4,72 244,72 252,68 12,68" fill="#022C22" opacity="0.85"/>
+        <rect x="0" y="4" width="244" height="68" rx="8" fill="url(#ar-card)" stroke="#10B981" stroke-opacity="0.6"/>
+        <rect x="0" y="4" width="244" height="3.5" rx="1.5" fill="#10B981"/>
+        <rect x="14" y="19" width="32" height="32" rx="8" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45"/>
+        <circle cx="30" cy="35" r="3" fill="#34D399"/>
+        <path d="M23 30 A8 8 0 0 0 23 40 M37 30 A8 8 0 0 1 37 40" fill="none" stroke="#34D399" stroke-width="1.8" stroke-linecap="round"/>
+        <text x="56" y="31" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">YT · IG · FB Reels</text>
+        <text x="56" y="48" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.6">Daily cap · 3× retry guard</text>
+        <text x="56" y="62" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Graph v21/v22 + Data API v3</text>
+        <circle cx="228" cy="19" r="3" fill="#FDE68A"><animate attributeName="opacity" values="0.3;1;0.3" dur="2.1s" repeatCount="indefinite"/></circle>
+      </g>
+
+      <path d="M 716 58 L 734 58" stroke="#10B981" stroke-width="2" stroke-dasharray="4 3"/>
+
+      <!-- 3D Card 3: Cleanup & Dual Alerts -->
+      <g transform="translate(738, 22)" filter="url(#ar-shadow)">
+        <polygon points="236,4 244,0 244,68 236,72" fill="#047857" opacity="0.85"/>
+        <polygon points="4,72 236,72 244,68 12,68" fill="#022C22" opacity="0.85"/>
+        <rect x="0" y="4" width="236" height="68" rx="8" fill="url(#ar-card)" stroke="#10B981" stroke-opacity="0.6"/>
+        <rect x="0" y="4" width="236" height="3.5" rx="1.5" fill="#10B981"/>
+        <rect x="14" y="19" width="32" height="32" rx="8" fill="#10B981" fill-opacity="0.16" stroke="#10B981" stroke-opacity="0.45"/>
+        <path d="M24 31 L36 31 M26 31 L27 42 L33 42 L34 31 M28 28 L32 28" fill="none" stroke="#34D399" stroke-width="1.8" stroke-linecap="round"/>
+        <text x="56" y="31" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="700">Cleanup &amp; Alerts</text>
+        <text x="56" y="48" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9.6">Auto-delete MP4 post-publish</text>
+        <text x="56" y="62" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10">Telegram + Gmail SMTP SSL</text>
+        <circle cx="220" cy="19" r="3" fill="#34D399"><animate attributeName="opacity" values="1;0.35;1" dur="2.5s" repeatCount="indefinite"/></circle>
+      </g>
+    </g>
+
+    <!-- RIGHT RETURN LOOP: Low Queue ≤ 2 → Auto-Trigger -->
+    <g>
+      <path d="M 1032 396 L 1112 396 Q 1128 396 1128 380 L 1128 134 Q 1128 118 1112 118 L 1032 118" fill="none" stroke="url(#ar-loop)" stroke-width="2.4" stroke-dasharray="6 5" opacity="0.88">
+        <animate attributeName="stroke-dashoffset" from="22" to="0" dur="2.2s" repeatCount="indefinite"/>
+      </path>
+      <polygon points="1044,112 1044,124 1032,118" fill="#F59E0B"/>
+      <circle r="4.5" fill="#A7F3D0" filter="url(#ar-glow-dot)">
+        <animateMotion dur="3.6s" repeatCount="indefinite">
+          <mpath href="#ar-fb-loop"/>
+        </animateMotion>
+      </circle>
+      <g transform="translate(1152, 258) rotate(-90)">
+        <rect x="-86" y="-12" width="172" height="22" rx="11" fill="#1E293B" stroke="#34D399" stroke-opacity="0.5"/>
+        <text x="0" y="3" text-anchor="middle" fill="#A7F3D0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="700">LOW QUEUE (≤2) → REFILL</text>
+      </g>
+    </g>
+
+    <!-- Outer Frame -->
+    <rect x="1" y="1" width="1198" height="478" rx="18" fill="none" stroke="url(#ar-frame)" stroke-width="1.5"/>
+  </g>
+</svg>
