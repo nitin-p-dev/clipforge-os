@@ -1,12 +1,12 @@
 name: ClipForge-OS AutoPost
 
 on:
-  # Once external cron-job.org triggers are verified (HTTP 204 + green runs), comment out or remove this schedule block to prevent duplicate runs in the same hour slot.
-  schedule:
-    # 11:00 AM IST pre-warm (Telegram intake + Kaggle GPU pre-trigger only)
-    - cron: "30 5 * * *"
-    # 12:00 PM, 2:00 PM, 4:00 PM, 6:00 PM, 8:00 PM, 10:00 PM IST peak slots
-    - cron: "30 6,8,10,12,14,16 * * *"
+  # Disabled: external cron-job.org now triggers workflow_dispatch on exact IST slots to avoid delayed/duplicate runs.
+  # schedule:
+  #   # 11:00 AM IST pre-warm (Telegram intake + Kaggle GPU pre-trigger only)
+  #   - cron: "30 5 * * *"
+  #   # 12:00 PM, 2:00 PM, 4:00 PM, 6:00 PM, 8:00 PM, 10:00 PM IST peak slots
+  #   - cron: "30 6,8,10,12,14,16 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
