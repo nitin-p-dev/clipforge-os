@@ -355,6 +355,63 @@ Confirm `check_setup.py` reports **0 FAIL** (warnings for disabled platforms are
 
 ---
 
+## Reliable Exact-Time Scheduling with cron-job.org ($0 Alternative to GitHub Cron)
+
+### Why This Helps
+GitHub's built-in free `schedule:` cron can delay execution by 15–45+ minutes or silently drop ticks at `:00` and `:30` UTC — especially right after pushing fresh cron edits. Using a free external scheduler like **[cron-job.org](https://cron-job.org/)** to trigger `.github/workflows/autopost.yml` via GitHub's `workflow_dispatch` REST API gives you exact `Asia/Kolkata` (IST) firing times with HTTP delivery logs.
+
+### Step 1: Create a Repo-Scoped Fine-Grained GitHub Token
+1. Go to GitHub **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+2. Give it a clear name (e.g., `clipforge-cron-trigger`) and pick an expiration date (note the expiry date in your calendar so you renew it before runs stop).
+3. Under **Repository access**, select **Only select repositories** → pick `<owner>/<repo>`.
+4. Under **Repository permissions**:
+   - **`Actions`**: **`Read and write`**
+   - Leave every other permission at **`No access`**.
+5. Click **Generate token** and copy it safely into your password manager / `cron-job.org` header. Never commit, log, or share this token.
+
+### Step 2: Configure Two Jobs in `cron-job.org` (`Asia/Kolkata`)
+For **both** jobs, use:
+- **HTTP Method:** `POST`
+- **URL:**
+  ```text
+  https://api.github.com/repos/<owner>/<repo>/actions/workflows/autopost.yml/dispatches
+  ```
+- **Timezone:** `Asia/Kolkata` (IST)
+- **Required Headers (4 headers):**
+
+  | Header Name | Value |
+  | :--- | :--- |
+  | `Accept` | `application/vnd.github+json` |
+  | `Authorization` | `Bearer <YOUR_GITHUB_TOKEN>` |
+  | `X-GitHub-Api-Version` | `2022-11-28` |
+  | `Content-Type` | `application/json` |
+
+Create these two jobs:
+
+1. **Job 1 — Peak Publish Slots** (`12, 14, 16, 18, 20, 22` at minute `0`, every day in `Asia/Kolkata`):
+   - **Request Body (JSON):**
+     ```json
+     {"ref": "main", "inputs": {"dry_run": false, "max_per_run": "1", "prewarm_only": false}}
+     ```
+2. **Job 2 — Pre-Warm Only** (`11` at minute `0`, every day in `Asia/Kolkata`):
+   - **Request Body (JSON):**
+     ```json
+     {"ref": "main", "inputs": {"dry_run": false, "max_per_run": "1", "prewarm_only": true}}
+     ```
+
+### Step 3: What to Expect & Troubleshooting
+- **`HTTP 204 No Content` means SUCCESS** (GitHub does not return `200 OK` for dispatches).
+- Dispatched runs appear in GitHub Actions as manually triggered by the token owner (instead of `Scheduled`) — that is expected.
+- **Pre-warm runs (`prewarm_only: true`)** show **Publish due clips** as *skipped* and **Run autonomous controller** as *passed*.
+- **Common HTTP errors:**
+  - **`401 Unauthorized`**: Bad/expired token, wrong prefix, or missing space after `Bearer`.
+  - **`403 Forbidden`**: Token is missing repository permission **`Actions: Read and write`** or isn't scoped to `<owner>/<repo>`.
+  - **`404 Not Found`**: Wrong `<owner>/<repo>`, workflow filename (`autopost.yml`), branch (`main`), or repo visibility/token scope mismatch.
+  - **`422 Unprocessable Entity`**: The updated `.github/workflows/autopost.yml` with `prewarm_only` is not yet pushed to `main`, or GitHub rejected a JSON input type (if boolean values are rejected, retry with quoted `"true"` / `"false"` strings).
+- **Avoid Duplicate Runs:** Once **both** `cron-job.org` jobs return `HTTP 204` and produce green Actions runs, comment out or remove the `on.schedule:` block in `.github/workflows/autopost.yml` so GitHub Cron and `cron-job.org` do not both fire in the same hour slot.
+
+---
+
 ## Real-World Deployment Notes
 
 > [!NOTE]

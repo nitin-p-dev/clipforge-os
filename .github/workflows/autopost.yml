@@ -1,6 +1,7 @@
 name: ClipForge-OS AutoPost
 
 on:
+  # Once external cron-job.org triggers are verified (HTTP 204 + green runs), comment out or remove this schedule block to prevent duplicate runs in the same hour slot.
   schedule:
     # 11:00 AM IST pre-warm (Telegram intake + Kaggle GPU pre-trigger only)
     - cron: "30 5 * * *"
@@ -18,6 +19,11 @@ on:
         required: false
         default: "1"
         type: string
+      prewarm_only:
+        description: "Run autonomous controller only (skip publish_due_clips)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: clipforge-autopost
@@ -47,7 +53,7 @@ jobs:
 
       - name: Publish due clips
         id: publish_due_clips
-        if: github.event.schedule != '30 5 * * *'
+        if: github.event.schedule != '30 5 * * *' && inputs.prewarm_only != true
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}

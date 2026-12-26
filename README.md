@@ -377,7 +377,8 @@ ClipForge-OS ships with a curated, GitHub-tracked royalty-free media library (al
 
 ## Quick Start
 
-> **First-time deploying or forking?** Start with the **[Full Step-by-Step Setup Guide (`docs/SETUP.md`)](docs/SETUP.md)** and its **[Real-World Deployment Notes](docs/SETUP.md#real-world-deployment-notes)** box (covers BotFather, Meta 5 scopes, YouTube OAuth 7-day expiry, Kaggle dataset slug, and cron jitter).
+> **First-time deploying or forking?** Start with the **[Full Step-by-Step Setup Guide (`docs/SETUP.md`)](docs/SETUP.md)** and its **[Real-World Deployment Notes](docs/SETUP.md#real-world-deployment-notes)** box (covers BotFather, Meta 5 scopes, YouTube OAuth 7-day expiry, Kaggle dataset slug, and cron jitter).  
+> **Want exact IST timing?** See **[Reliable Exact-Time Scheduling with cron-job.org ($0 Alternative to GitHub Cron)](docs/SETUP.md#reliable-exact-time-scheduling-with-cron-joborg-0-alternative-to-github-cron)** for `workflow_dispatch` + `prewarm_only` API setup.
 
 Expand each step below for the compact overview.
 
