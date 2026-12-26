@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Literal, Optional
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel, Field
@@ -21,6 +22,42 @@ PlatformName = Literal["youtube", "instagram", "facebook"]
 PlatformStatus = Literal["PENDING", "SKIPPED", "PUBLISHED", "FAILED"]
 SourceVideoStatus = Literal["QUEUED", "ACTIVE", "EXHAUSTED", "FAILED"]
 MAX_UPLOAD_SIZE_MB = 48.0
+IST_PEAK_HOURS: tuple[int, ...] = (12, 14, 16, 18, 20, 22)
+DUE_GRACE_MINUTES = 15
+
+
+def get_ist_tz() -> tzinfo:
+    """Return Asia/Kolkata timezone with fixed +05:30 fallback for minimal containers."""
+    try:
+        return ZoneInfo("Asia/Kolkata")
+    except Exception:
+        return timezone(timedelta(hours=5, minutes=30), name="IST")
+
+
+def ist_day_start_utc(now_utc: datetime | None = None) -> datetime:
+    """Return 00:00:00 IST for the current IST calendar day converted to UTC."""
+    ref = (now_utc or datetime.now(timezone.utc)).astimezone(get_ist_tz())
+    start_ist = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start_ist.astimezone(timezone.utc)
+
+
+def next_ist_peak_slot(
+    after_utc: datetime,
+    peak_hours: tuple[int, ...] = IST_PEAK_HOURS,
+    inclusive: bool = True,
+) -> datetime:
+    """Return the next IST peak publishing slot (12/14/16/18/20/22 IST) in UTC."""
+    ist_tz = get_ist_tz()
+    ref_ist = after_utc.astimezone(ist_tz)
+    ordered_hours = sorted(peak_hours)
+    for day_offset in (0, 1):
+        day = ref_ist.date() + timedelta(days=day_offset)
+        for hour in ordered_hours:
+            slot_ist = datetime(day.year, day.month, day.day, hour, 0, 0, tzinfo=ist_tz)
+            if (slot_ist >= ref_ist) if inclusive else (slot_ist > ref_ist):
+                return slot_ist.astimezone(timezone.utc)
+    # Unreachable for non-empty peak_hours
+    return after_utc.astimezone(timezone.utc)
 
 
 class SourceVideoRecord(BaseModel):
@@ -244,10 +281,21 @@ class SupabaseBridge:
             return _parse_iso_dt(rows[0]["scheduled_at"])
         return None
 
-    def compute_next_schedule_start(self, interval_hours: int) -> datetime:
-        """Start from latest pending scheduled_at + interval, or NOW() + 5 minutes."""
-        now_plus_5 = datetime.now(timezone.utc) + timedelta(minutes=5)
+    def compute_next_schedule_start(
+        self,
+        interval_hours: int,
+        now_utc: datetime | None = None,
+    ) -> datetime:
+        """Align 2h cadence to IST peak slots (12-22 IST); otherwise stagger cleanly."""
+        ref_now = now_utc or datetime.now(timezone.utc)
+        now_plus_5 = ref_now + timedelta(minutes=5)
         latest = self._latest_pending_scheduled_at()
+        if interval_hours == 2:
+            if latest is None or latest < ref_now:
+                return next_ist_peak_slot(ref_now, inclusive=True)
+            next_after_latest = next_ist_peak_slot(latest, inclusive=False)
+            min_slot = next_ist_peak_slot(ref_now, inclusive=True)
+            return next_after_latest if next_after_latest >= min_slot else min_slot
         if latest is None:
             return now_plus_5
         candidate = latest + timedelta(hours=max(1, interval_hours))
@@ -343,7 +391,15 @@ class SupabaseBridge:
             try:
                 storage_path = f"jobs/{job_id}/{local_mp4.name}"
                 public_url = self.upload_clip_video(local_mp4, storage_path)
-                scheduled_at = start_slot + timedelta(hours=len(enqueued) * step_hours)
+                if step_hours == 2:
+                    if not enqueued:
+                        scheduled_at = start_slot
+                    else:
+                        scheduled_at = next_ist_peak_slot(
+                            enqueued[-1].scheduled_at, inclusive=False
+                        )
+                else:
+                    scheduled_at = start_slot + timedelta(hours=len(enqueued) * step_hours)
                 record = self.enqueue_clip(
                     plan=plan,
                     source_url=manifest.source_url,
@@ -369,13 +425,20 @@ class SupabaseBridge:
             )
         return enqueued
 
-    def fetch_due_clips(self, limit: int = 5, max_retries: int = 3) -> list[QueueRecord]:
-        """Fetch rows due now with >=1 PENDING platform and retry_count < max_retries."""
-        now_iso = datetime.now(timezone.utc).isoformat()
+    def fetch_due_clips(
+        self,
+        limit: int = 25,
+        max_retries: int = 3,
+        grace_minutes: int = DUE_GRACE_MINUTES,
+        now_utc: datetime | None = None,
+    ) -> list[QueueRecord]:
+        """Fetch rows due now (+ small cron-jitter grace) with >=1 PENDING platform."""
+        ref_now = now_utc or datetime.now(timezone.utc)
+        due_cutoff = (ref_now + timedelta(minutes=max(0, grace_minutes))).isoformat()
         url = f"{self.supabase_url}/rest/v1/clips_queue"
         params = {
             "select": "*",
-            "scheduled_at": f"lte.{now_iso}",
+            "scheduled_at": f"lte.{due_cutoff}",
             "retry_count": f"lt.{max_retries}",
             "or": "(yt_status.eq.PENDING,ig_status.eq.PENDING,fb_status.eq.PENDING)",
             "order": "scheduled_at.asc",
@@ -397,10 +460,14 @@ class SupabaseBridge:
             rows = resp.json()
         return QueueRecord.model_validate(rows[0]) if rows else None
 
-    def count_published_today(self, platform: PlatformName) -> int:
-        """Count clips published in the last 24 hours on ``platform`` for rate-limiting."""
+    def count_published_today(
+        self,
+        platform: PlatformName,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Count clips published in the current IST calendar day (00:00 IST -> now)."""
         status_col, _ = PLATFORM_COLUMN_MAP[platform]
-        cutoff_iso = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        cutoff_iso = ist_day_start_utc(now_utc).isoformat()
         url = f"{self.supabase_url}/rest/v1/clips_queue"
         params = {
             "select": "id",

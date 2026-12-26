@@ -43,8 +43,9 @@ def test_workflow_yaml() -> None:
     assert isinstance(parsed, dict), "Invalid autopost.yml structure"
     triggers = parsed.get("on") or parsed.get(True)  # PyYAML may parse 'on' as True in YAML 1.1
     assert isinstance(triggers, dict) and "schedule" in triggers and "workflow_dispatch" in triggers
-    cron = triggers["schedule"][0]["cron"]
-    assert cron == "0 */2 * * *", f"Unexpected cron schedule: {cron}"
+    crons = [entry["cron"] for entry in triggers["schedule"]]
+    assert "30 5 * * *" in crons, f"Missing 11:00 AM IST pre-warm cron in {crons}"
+    assert "30 6,8,10,12,14,16 * * *" in crons, f"Missing IST peak cron in {crons}"
 
     for secret_name in (
         "SUPABASE_URL",
@@ -147,6 +148,7 @@ def test_live_supabase_roundtrip() -> None:
             bridge=bridge,
             publisher_overrides={"instagram": lambda _rec, _cfg: mock_media_id},
             target_clip_id=row_id,
+            force_outside_window=True,
         )
         assert cycle_summary["published"].get(row_id, {}).get("instagram") == mock_media_id
         assert storage_path in cycle_summary["cleaned_up"], (

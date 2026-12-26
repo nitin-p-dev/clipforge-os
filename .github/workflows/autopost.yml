@@ -2,7 +2,10 @@ name: ClipForge-OS AutoPost
 
 on:
   schedule:
-    - cron: "0 */2 * * *"
+    # 11:00 AM IST pre-warm (Telegram intake + Kaggle GPU pre-trigger only)
+    - cron: "30 5 * * *"
+    # 12:00 PM, 2:00 PM, 4:00 PM, 6:00 PM, 8:00 PM, 10:00 PM IST peak slots
+    - cron: "30 6,8,10,12,14,16 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -44,6 +47,7 @@ jobs:
 
       - name: Publish due clips
         id: publish_due_clips
+        if: github.event.schedule != '30 5 * * *'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
@@ -60,7 +64,10 @@ jobs:
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           DEFAULT_POST_INTERVAL_HOURS: ${{ secrets.DEFAULT_POST_INTERVAL_HOURS || '4' }}
           POST_INTERVAL_HOURS: ${{ secrets.POST_INTERVAL_HOURS || '2' }}
-          MAX_DAILY_POSTS_PER_PLATFORM: ${{ secrets.MAX_DAILY_POSTS_PER_PLATFORM || '4' }}
+          MAX_DAILY_POSTS_PER_PLATFORM: ${{ secrets.MAX_DAILY_POSTS_PER_PLATFORM || '6' }}
+          PUBLISH_WINDOW_START_IST: ${{ secrets.PUBLISH_WINDOW_START_IST || '12' }}
+          PUBLISH_WINDOW_END_IST: ${{ secrets.PUBLISH_WINDOW_END_IST || '23' }}
+          FORCE_PUBLISH_OUTSIDE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: |
           MAX_PER_RUN="${{ inputs.max_per_run || '1' }}"
           if [ "${{ inputs.dry_run }}" = "true" ]; then

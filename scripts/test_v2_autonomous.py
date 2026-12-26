@@ -27,8 +27,15 @@ from core.renderer import RenderedClip  # noqa: E402
 from core.transcribe import TranscriptResult, TranscriptSegment, WordTimestamp  # noqa: E402
 from publisher.facebook_uploader import publish_facebook_reel  # noqa: E402
 from publisher.instagram_uploader import IG_GRAPH_BASE, publish_instagram_reel  # noqa: E402
-from publisher.scheduler_worker import run_scheduler_cycle  # noqa: E402
-from publisher.supabase_bridge import PLATFORM_COLUMN_MAP, QueueRecord, SourceVideoRecord  # noqa: E402
+from publisher.scheduler_worker import is_within_ist_publish_window, run_scheduler_cycle  # noqa: E402
+from publisher.supabase_bridge import (  # noqa: E402
+    PLATFORM_COLUMN_MAP,
+    QueueRecord,
+    SourceVideoRecord,
+    get_ist_tz,
+    ist_day_start_utc,
+    next_ist_peak_slot,
+)
 from run_pipeline import _run_auto_source_pipeline, _make_console  # noqa: E402
 from scripts.autonomous_controller import compute_runway_hours, run_controller_cycle  # noqa: E402
 
@@ -448,7 +455,10 @@ def test_metadata_notebooks_workflow_and_url_parser() -> None:
 
     wf = yaml.safe_load((PROJECT_ROOT / ".github" / "workflows" / "autopost.yml").read_text(encoding="utf-8"))
     triggers = wf.get("on") or wf.get(True)
-    assert triggers["schedule"][0]["cron"] == "0 */2 * * *"
+    crons = [entry["cron"] for entry in triggers["schedule"]]
+    assert crons == ["30 5 * * *", "30 6,8,10,12,14,16 * * *"], f"Unexpected crons: {crons}"
+    pub_step = next(s for s in wf["jobs"]["autopost"]["steps"] if s.get("id") == "publish_due_clips")
+    assert "30 5 * * *" in pub_step["if"]
 
     assert extract_youtube_url("/add https://youtu.be/abc123") == "https://youtu.be/abc123"
     assert extract_youtube_url("Check https://www.youtube.com/watch?v=xyz999.") == "https://www.youtube.com/watch?v=xyz999"
@@ -621,6 +631,7 @@ def test_meta_endpoints_token_normalization_and_skipped_promotion() -> None:
         dry_run=False,
         max_per_run=1,
         bridge=fake_bridge,  # type: ignore[arg-type]
+        force_outside_window=True,
         publisher_overrides={
             "instagram": lambda _r, _c: "ig_101",
             "facebook": lambda _r, _c: "fb_202",
@@ -640,6 +651,7 @@ def test_meta_endpoints_token_normalization_and_skipped_promotion() -> None:
         max_per_run=1,
         bridge=done_bridge,  # type: ignore[arg-type]
         target_clip_id="clip-row-1",
+        force_outside_window=True,
         publisher_overrides={
             "instagram": lambda _r, _c: (_ for _ in ()).throw(AssertionError("Should not re-post IG")),
             "facebook": lambda _r, _c: (_ for _ in ()).throw(AssertionError("Should not reopen completed row")),
@@ -647,6 +659,182 @@ def test_meta_endpoints_token_normalization_and_skipped_promotion() -> None:
     )
     assert summary_done["published"] == {}
     print("[PASS] (g) Meta v21.0 endpoint, token normalization, safe code 190 diag, and SKIPPED promotion verified.")
+
+
+def test_head_of_line_unblocking_and_ist_window_cap() -> None:
+    ist_tz = get_ist_tz()
+    # 1. Head-of-line queue blocking fix:
+    # Clip #1: IG=PUBLISHED, FB=PUBLISHED, YT=PENDING (YT at daily cap 6/6)
+    # Clip #2: IG=PENDING, FB=PENDING, YT=PENDING (IG=2/6, FB=3/6)
+    now_ist_inside = datetime(2026, 12, 26, 16, 5, 0, tzinfo=ist_tz)
+    now_utc_inside = now_ist_inside.astimezone(timezone.utc)
+    clip1 = QueueRecord(
+        id="clip-1-yt-capped",
+        source_url="https://youtube.com/watch?v=c1",
+        title="Clip One",
+        caption="c1",
+        hashtags=["#shorts"],
+        virality_score=90,
+        duration_sec=35.0,
+        storage_path="jobs/j1/clip_01.mp4",
+        public_video_url="https://example.com/clip_01.mp4",
+        scheduled_at=now_utc_inside - timedelta(hours=4),
+        ig_status="PUBLISHED",
+        fb_status="PUBLISHED",
+        yt_status="PENDING",
+        retry_count=0,
+        created_at=now_utc_inside - timedelta(hours=6),
+    )
+    clip2 = clip1.model_copy(
+        update={
+            "id": "clip-2-eligible",
+            "title": "Clip Two",
+            "storage_path": "jobs/j1/clip_02.mp4",
+            "public_video_url": "https://example.com/clip_02.mp4",
+            "scheduled_at": now_utc_inside - timedelta(hours=2),
+            "ig_status": "PENDING",
+            "fb_status": "PENDING",
+            "yt_status": "PENDING",
+        }
+    )
+
+    class _FakeMultiClipBridge:
+        def __init__(self, rows: list[QueueRecord], counts: dict[str, int]) -> None:
+            self.rows = {r.id: r for r in rows}
+            self.order = [r.id for r in rows]
+            self.counts = dict(counts)
+            self.cleaned: list[str] = []
+            self.seen_fetch_limit = 0
+
+        def fetch_due_clips(
+            self, limit: int = 25, max_retries: int = 3, now_utc: Optional[datetime] = None
+        ) -> list[QueueRecord]:
+            self.seen_fetch_limit = limit
+            return [self.rows[cid] for cid in self.order][:limit]
+
+        def fetch_clip_by_id(self, clip_id: str) -> Optional[QueueRecord]:
+            return self.rows.get(clip_id)
+
+        def count_published_today(self, platform: str, now_utc: Optional[datetime] = None) -> int:
+            return self.counts[platform]
+
+        def update_clip_status(
+            self,
+            clip_id: str,
+            platform: str,
+            status: str,
+            remote_id: Optional[str] = None,
+            error_message: Optional[str] = None,
+            increment_retry: bool = False,
+        ) -> QueueRecord:
+            status_col, id_col = PLATFORM_COLUMN_MAP[platform]  # type: ignore[index]
+            updates: dict[str, Any] = {status_col: status}
+            if remote_id:
+                updates[id_col] = remote_id
+            if status == "PUBLISHED":
+                self.counts[platform] += 1
+            if increment_retry:
+                updates["retry_count"] = self.rows[clip_id].retry_count + 1
+            self.rows[clip_id] = self.rows[clip_id].model_copy(update=updates)
+            return self.rows[clip_id]
+
+        def cleanup_storage_if_complete(self, clip_row: QueueRecord) -> bool:
+            if any(s == "PENDING" for s in (clip_row.ig_status, clip_row.yt_status, clip_row.fb_status)):
+                return False
+            self.cleaned.append(clip_row.storage_path)
+            return True
+
+    cfg = get_settings(reload=True).model_copy(
+        update={
+            "enable_youtube": True,
+            "enable_instagram": True,
+            "enable_facebook": True,
+            "max_daily_posts_per_platform": 6,
+            "publish_window_start_ist": 12,
+            "publish_window_end_ist": 23,
+        }
+    )
+    multi_bridge = _FakeMultiClipBridge(
+        [clip1, clip2],
+        {"youtube": 6, "instagram": 2, "facebook": 3},
+    )
+    res = run_scheduler_cycle(
+        settings=cfg,
+        dry_run=False,
+        max_per_run=1,
+        bridge=multi_bridge,  # type: ignore[arg-type]
+        now_utc=now_utc_inside,
+        publisher_overrides={
+            "youtube": lambda _r, _c: (_ for _ in ()).throw(AssertionError("YT is capped")),
+            "instagram": lambda _r, _c: "ig_clip2",
+            "facebook": lambda _r, _c: "fb_clip2",
+        },
+    )
+    assert multi_bridge.seen_fetch_limit >= 25
+    assert res["deferred_clips"] == ["clip-1-yt-capped"]
+    assert res["processed_eligible"] == 1
+    assert res["published"] == {"clip-2-eligible": {"instagram": "ig_clip2", "facebook": "fb_clip2"}}
+    # Clip #1 must remain untouched and retained for YouTube; Clip #2 also retains MP4 for YouTube.
+    assert multi_bridge.rows["clip-1-yt-capped"].yt_status == "PENDING"
+    assert multi_bridge.rows["clip-2-eligible"].ig_status == "PUBLISHED"
+    assert multi_bridge.rows["clip-2-eligible"].fb_status == "PUBLISHED"
+    assert multi_bridge.rows["clip-2-eligible"].yt_status == "PENDING"
+    assert multi_bridge.cleaned == []
+
+    # 2. IST publishing window guard (11:59 IST deferred, 12:00 & 23:59 allowed, override bypasses)
+    t_before = datetime(2026, 12, 26, 11, 59, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    t_start = datetime(2026, 12, 26, 12, 0, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    t_end = datetime(2026, 12, 26, 23, 59, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    t_night = datetime(2026, 12, 27, 0, 1, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    assert not is_within_ist_publish_window(t_before, 12, 23)
+    assert is_within_ist_publish_window(t_start, 12, 23)
+    assert is_within_ist_publish_window(t_end, 12, 23)
+    assert not is_within_ist_publish_window(t_night, 12, 23)
+
+    res_deferred = run_scheduler_cycle(
+        settings=cfg,
+        dry_run=False,
+        max_per_run=1,
+        bridge=multi_bridge,  # type: ignore[arg-type]
+        now_utc=t_before,
+        force_outside_window=False,
+    )
+    assert res_deferred["window_deferred"] is True and res_deferred["published"] == {}
+
+    # Manual override bypasses window cleanly
+    res_forced = run_scheduler_cycle(
+        settings=cfg,
+        dry_run=False,
+        max_per_run=1,
+        bridge=_FakeMultiClipBridge([clip2], {"youtube": 0, "instagram": 0, "facebook": 0}),  # type: ignore[arg-type]
+        now_utc=t_night,
+        force_outside_window=True,
+        publisher_overrides={
+            "youtube": lambda _r, _c: "yt_forced",
+            "instagram": lambda _r, _c: "ig_forced",
+            "facebook": lambda _r, _c: "fb_forced",
+        },
+    )
+    assert res_forced["window_deferred"] is False
+    assert res_forced["published"]["clip-2-eligible"] == {
+        "youtube": "yt_forced",
+        "instagram": "ig_forced",
+        "facebook": "fb_forced",
+    }
+
+    # 3. IST calendar-day boundary resets cleanly at 00:00 IST (prevents cron-jitter stalls)
+    cutoff_utc = ist_day_start_utc(datetime(2026, 12, 26, 12, 0, 0, tzinfo=ist_tz).astimezone(timezone.utc))
+    assert cutoff_utc == datetime(2026, 12, 25, 18, 30, 0, tzinfo=timezone.utc)
+    yesterday_jitter_pub = datetime(2026, 12, 25, 12, 18, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    today_pub = datetime(2026, 12, 26, 12, 0, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    assert yesterday_jitter_pub < cutoff_utc <= today_pub
+
+    # Peak slot snapping check
+    slot_morning = next_ist_peak_slot(datetime(2026, 12, 26, 11, 15, 0, tzinfo=ist_tz).astimezone(timezone.utc))
+    assert slot_morning.astimezone(ist_tz).hour == 12 and slot_morning.astimezone(ist_tz).minute == 0
+    slot_next_day = next_ist_peak_slot(datetime(2026, 12, 26, 22, 0, 0, tzinfo=ist_tz).astimezone(timezone.utc), inclusive=False)
+    assert slot_next_day.astimezone(ist_tz).day == 27 and slot_next_day.astimezone(ist_tz).hour == 12
+    print("[PASS] (h) Head-of-line queue unblocking, IST window guard, 00:00 IST reset & peak slot snap verified.")
 
 
 def main() -> int:
@@ -660,6 +848,7 @@ def main() -> int:
     test_stale_kaggle_lock_auto_recovery()
     test_metadata_notebooks_workflow_and_url_parser()
     test_meta_endpoints_token_normalization_and_skipped_promotion()
+    test_head_of_line_unblocking_and_ist_window_cap()
     print("=" * 72)
     print("All v2 autonomous factory tests PASSED.")
     return 0

@@ -128,7 +128,9 @@ class Settings(BaseModel):
     channel_brand_name: str = Field(default="ClipForge_Brand_Name", max_length=100)
     channel_watermark_text: str = Field(default="", max_length=60)
     default_post_interval_hours: int = Field(default=4, ge=1, le=168)
-    max_daily_posts_per_platform: int = Field(default=4, ge=1, le=50)
+    max_daily_posts_per_platform: int = Field(default=6, ge=1, le=50)
+    publish_window_start_ist: int = Field(default=12, ge=0, le=23)
+    publish_window_end_ist: int = Field(default=23, ge=0, le=23)
     max_clip_size_mb: int = Field(default=44, ge=10, le=50)
     allow_synthetic_bgm: bool = Field(default=False)
 
@@ -204,7 +206,13 @@ class Settings(BaseModel):
                 os.getenv("DEFAULT_POST_INTERVAL_HOURS"), 4
             ),
             max_daily_posts_per_platform=_parse_int(
-                os.getenv("MAX_DAILY_POSTS_PER_PLATFORM"), 4
+                os.getenv("MAX_DAILY_POSTS_PER_PLATFORM"), 6
+            ),
+            publish_window_start_ist=_parse_int(
+                os.getenv("PUBLISH_WINDOW_START_IST"), 12
+            ),
+            publish_window_end_ist=_parse_int(
+                os.getenv("PUBLISH_WINDOW_END_IST"), 23
             ),
             max_clip_size_mb=_parse_int(os.getenv("MAX_CLIP_SIZE_MB"), 44),
             allow_synthetic_bgm=_parse_bool(os.getenv("ALLOW_SYNTHETIC_BGM"), False),

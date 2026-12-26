@@ -91,7 +91,7 @@ flowchart TB
     subgraph CONTROL["TIER 01  ·  CONTROL & TRIGGER PLANE"]
         direction LR
         TG["Telegram Bot<br/>/add &lt;url&gt; · /status<br/>(Chat-ID Locked)"]
-        CRON["GitHub Actions Cron<br/>0 */2 * * *<br/>(.github/workflows/autopost.yml)"]
+        CRON["GitHub Actions Cron<br/>11 AM Pre-Warm · 12–10 PM IST<br/>(.github/workflows/autopost.yml)"]
         CTRL["Autonomous Controller<br/>scripts/autonomous_controller.py<br/>Low Queue ≤ 2 Check"]
         LOCK["Self-Healing Lock<br/>kaggle_run_lock (90m TTL)<br/>kaggle kernels status"]
     end
@@ -172,7 +172,7 @@ flowchart TB
 <td width="50%" valign="top">
 
 ### Zero-Touch Autonomous Loop
-- Runs every **2 hours** via GitHub Actions (`0 */2 * * *`).
+- Runs **daily peak-reach slots** via GitHub Actions: **11:00 AM IST pre-warm** (`30 5 * * *`, Telegram intake + Kaggle pre-trigger only) plus **6 publish slots** at **12 PM, 2 PM, 4 PM, 6 PM, 8 PM, and 10 PM IST** (`30 6,8,10,12,14,16 * * *`).
 - Polls Telegram for newly queued links, publishes due clips, checks queue runway, and triggers headless Kaggle GPU runs via `kaggle kernels push -p kaggle_kernel` when pending clips drop to `<= LOW_QUEUE_THRESHOLD` (default `2`).
 - Processes long videos in **strict FIFO order** (`source_videos`) and persists `used_ranges` so no viral moment is ever clipped twice.
 
@@ -199,7 +199,7 @@ flowchart TB
 
 ### Multi-Platform Rate-Limit &amp; Retry Engine
 - `publisher/scheduler_worker.py` dispatches independently to **YouTube Shorts**, **Instagram Reels**, and **Facebook Reels** — a single platform outage never blocks the others.
-- Enforces `MAX_DAILY_POSTS_PER_PLATFORM` (default `4`/24h; configurable via secret, e.g. `6`/day for YouTube Shorts) and retries up to `--max-retries 3` before marking `FAILED`.
+- Enforces `MAX_DAILY_POSTS_PER_PLATFORM` (default `6`/IST calendar day, resetting at `00:00 IST` to prevent cron-jitter stalls), scans past head-of-line capped clips, and retries up to `--max-retries 3` before marking `FAILED`.
 - Automatically **promotes previously `SKIPPED` platforms** on still-active clips when you flip `ENABLE_FACEBOOK=true` or `ENABLE_INSTAGRAM=true` later.
 
 </td>
@@ -231,7 +231,7 @@ flowchart TB
 | **Kaggle Notebooks** | Headless **NVIDIA T4 × 2 GPU** runner (`faster-whisper`, `h264_nvenc` render) | ~30 hrs/week GPU quota | **\$0** |
 | **Google Colab** | Optional backup T4 GPU runner (`notebooks/colab_runner.ipynb`) | Dynamic free T4 sessions | **\$0** |
 | **Supabase** | PostgreSQL (`clips_queue`, `source_videos`, `system_state`) + temp `clips` bucket | 500 MB DB · 1 GB Storage · 50 MB/file | **\$0** |
-| **GitHub Actions** | 24/7 cron (`0 */2 * * *`) installing `requirements-publisher.txt` in &lt;20s | 2,000 mins/mo (unlimited on public repos) | **\$0** |
+| **GitHub Actions** | IST peak cron (11 AM pre-warm + 12–10 PM IST) installing `requirements-publisher.txt` in &lt;20s | 2,000 mins/mo (unlimited on public repos) | **\$0** |
 | **Google Gemini API** | Chunked viral arc selection, hook titles, B-roll &amp; SFX planning | Free API tier (`gemini-3.5-flash-lite`) | **\$0** |
 | **Pixabay Video API** | Primary HD stock B-roll source (optional Pexels fallback) | Free API key with generous rate limit | **\$0** |
 | **Telegram Bot API** | Zero-server `/add` link intake, `/status` monitor, real-time alerts | Unlimited free bot messages | **\$0** |
@@ -272,7 +272,7 @@ ClipForge-OS is designed so a **public GitHub repository stays 100% leak-free**:
 | `FB_PAGE_ACCESS_TOKEN` | — | **Req if FB=true** | Long-lived Facebook Page `EAA...` token |
 | `DEFAULT_POST_INTERVAL_HOURS` | Optional (`4`) | Optional (`4`) | Default staggered schedule spacing |
 | `POST_INTERVAL_HOURS` | Optional (`2`) | Optional (`2`) | Autonomous cadence used for runway math |
-| `MAX_DAILY_POSTS_PER_PLATFORM` | Optional (`4`) | Optional (`4`) | 24h anti-spam cap per platform (e.g. `4`–`6`) |
+| `MAX_DAILY_POSTS_PER_PLATFORM` | Optional (`6`) | Optional (`6`) | IST calendar-day cap per platform (resets 00:00 IST) |
 | `MAX_CLIP_SIZE_MB` | Optional (`44`) | — | Adaptive bitrate target (&lt;50 MB Supabase cap) |
 | `ALLOW_SYNTHETIC_BGM` | Optional (`false`) | — | Keep `false` to skip synthetic comedy/podcast beds |
 | `CHANNEL_BRAND_NAME` | Optional | — | Brand reference label |
@@ -422,7 +422,7 @@ In your fork/repo, open **Settings → Secrets and variables → Actions** and a
 
 - **Core Queue:** `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `SUPABASE_BUCKET` (`clips`)
 - **Platform Toggles:** `ENABLE_INSTAGRAM`, `ENABLE_YOUTUBE`, `ENABLE_FACEBOOK`
-- **Cadence &amp; Safety:** `DEFAULT_POST_INTERVAL_HOURS` (`4`), `POST_INTERVAL_HOURS` (`2`), `MAX_DAILY_POSTS_PER_PLATFORM` (`4`), `LOW_QUEUE_THRESHOLD` (`2`)
+- **Cadence &amp; Safety:** `DEFAULT_POST_INTERVAL_HOURS` (`4`), `POST_INTERVAL_HOURS` (`2`), `MAX_DAILY_POSTS_PER_PLATFORM` (`6`), `PUBLISH_WINDOW_START_IST` (`12`), `PUBLISH_WINDOW_END_IST` (`23`), `LOW_QUEUE_THRESHOLD` (`2`)
 - **Publishing Keys:** Only required for enabled platforms (`IG_*`, `YT_*`, `FB_*`)
 - **Autonomous Refill &amp; Alerts (Optional):** `KAGGLE_USERNAME`, `KAGGLE_KEY`, `KAGGLE_KERNEL_ID`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ALERT_EMAIL_FROM`, `ALERT_EMAIL_APP_PASSWORD`, `ALERT_EMAIL_TO`
 
