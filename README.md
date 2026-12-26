@@ -11,7 +11,7 @@
 <p>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%20%7C%203.11-0F172A?style=for-the-badge&amp;logo=python&amp;logoColor=F59E0B" alt="Python 3.10 | 3.11"/></a>
   <a href="https://www.kaggle.com/"><img src="https://img.shields.io/badge/Kaggle-T4%20%C3%97%202%20GPU-C2410C?style=for-the-badge&amp;logo=kaggle&amp;logoColor=FFFFFF" alt="Kaggle T4 x2 GPU"/></a>
-  <a href="https://github.com/features/actions"><img src="https://img.shields.io/badge/GitHub%20Actions-2h%20Cron-065F46?style=for-the-badge&amp;logo=githubactions&amp;logoColor=6EE7B7" alt="GitHub Actions Cron"/></a>
+  <a href="https://github.com/features/actions"><img src="https://img.shields.io/badge/GitHub%20Actions-11%20AM%20Pre--Warm%20%C2%B7%2012--10%20PM%20IST-065F46?style=for-the-badge&amp;logo=githubactions&amp;logoColor=6EE7B7" alt="GitHub Actions IST Peak Schedule"/></a>
   <a href="https://supabase.com/"><img src="https://img.shields.io/badge/Supabase-FIFO%20Queue-059669?style=for-the-badge&amp;logo=supabase&amp;logoColor=FFFFFF" alt="Supabase"/></a>
 </p>
 <p>
@@ -246,7 +246,7 @@ flowchart TB
 ClipForge-OS is designed so a **public GitHub repository stays 100% leak-free**:
 
 1. **GitHub Repository Secrets** power the CI/CD cron publisher (`publisher.scheduler_worker`) and autonomous controller (`scripts/autonomous_controller.py`) — nothing is ever hardcoded in code or workflows.
-2. **Private Kaggle Dataset** (`<kaggle-username>/<secrets-dataset>`) holds `clipforge_env.txt` (`KEY=VALUE` format) mounted at `/kaggle/input/<secrets-dataset>/` for headless `kaggle kernels push` runs (with `UserSecretsClient` only as a secondary fallback). Cell 3 logs **only key names**, never values.
+2. **Private Kaggle Dataset** (`<kaggle-username>/clipforge-secrets`) holds `clipforge_env.txt` (`KEY=VALUE` format) mounted at `/kaggle/input/clipforge-secrets/` for headless `kaggle kernels push` runs (with `UserSecretsClient` only as a secondary fallback). Cell 3 logs **only key names**, never values. *(Keep the exact dataset slug `clipforge-secrets` — see [docs/SETUP.md](docs/SETUP.md#7-kaggle-private-secrets-dataset--headless-gpu-kernel).)*
 3. **Strict `.gitignore` Guardrails** exclude `.env`, `.env.*` (except `.env.example`), `clipforge_env.txt`, `cookies.txt`, `client_secret.json`, `token.json`, `work/`, and `output/`.
 
 | Variable | Kaggle Private Dataset | GitHub Actions Secret | Purpose |
@@ -273,6 +273,9 @@ ClipForge-OS is designed so a **public GitHub repository stays 100% leak-free**:
 | `DEFAULT_POST_INTERVAL_HOURS` | Optional (`4`) | Optional (`4`) | Default staggered schedule spacing |
 | `POST_INTERVAL_HOURS` | Optional (`2`) | Optional (`2`) | Autonomous cadence used for runway math |
 | `MAX_DAILY_POSTS_PER_PLATFORM` | Optional (`6`) | Optional (`6`) | IST calendar-day cap per platform (resets 00:00 IST) |
+| `PUBLISH_WINDOW_START_IST` | — | Optional (`12`) | IST publish window start hour (inclusive) |
+| `PUBLISH_WINDOW_END_IST` | — | Optional (`23`) | IST publish window end hour (inclusive through `:59`) |
+| `FORCE_PUBLISH_OUTSIDE_WINDOW` | — | *Workflow env* | Non-secret override (`true` on `workflow_dispatch`; local CLI `--force-window`) |
 | `MAX_CLIP_SIZE_MB` | Optional (`44`) | — | Adaptive bitrate target (&lt;50 MB Supabase cap) |
 | `ALLOW_SYNTHETIC_BGM` | Optional (`false`) | — | Keep `false` to skip synthetic comedy/podcast beds |
 | `CHANNEL_BRAND_NAME` | Optional | — | Brand reference label |
@@ -284,7 +287,7 @@ ClipForge-OS is designed so a **public GitHub repository stays 100% leak-free**:
 | `ALERT_EMAIL_TO` | Optional | Optional | Recipient alert email address |
 | `KAGGLE_USERNAME` | — | Optional | Required for auto `kaggle kernels push` |
 | `KAGGLE_KEY` | — | Optional | Kaggle API token for auto-trigger &amp; status check |
-| `KAGGLE_KERNEL_ID` | — | Optional | `<kaggle-username>/<kernel-slug>` |
+| `KAGGLE_KERNEL_ID` | — | **Req on forks** | `<kaggle-username>/<kernel-slug>` (override repo default!) |
 | `LOW_QUEUE_THRESHOLD` | — | Optional (`2`) | Auto-trigger Kaggle when pending clips `<= N` |
 
 ---
@@ -317,7 +320,7 @@ ClipForge-OS ships with a curated, GitHub-tracked royalty-free media library (al
 
 ```text
 .
-├── .github/workflows/autopost.yml     # 2h cron: publish due clips + failure alert + autonomous controller
+├── .github/workflows/autopost.yml     # 11 AM IST pre-warm + 12–10 PM IST peak slots + controller
 ├── assets/
 │   ├── banner.svg                     # 3D isometric hero banner (GitHub-safe SVG + SMIL pulses)
 │   ├── architecture_3d.svg            # 3-tier 3D isometric architecture diagram
@@ -374,7 +377,9 @@ ClipForge-OS ships with a curated, GitHub-tracked royalty-free media library (al
 
 ## Quick Start
 
-Expand each step below to deploy your own autonomous \$0/month factory.
+> **First-time deploying or forking?** Start with the **[Full Step-by-Step Setup Guide (`docs/SETUP.md`)](docs/SETUP.md)** and its **[Real-World Deployment Notes](docs/SETUP.md#real-world-deployment-notes)** box (covers BotFather, Meta 5 scopes, YouTube OAuth 7-day expiry, Kaggle dataset slug, and cron jitter).
+
+Expand each step below for the compact overview.
 
 <details>
 <summary><strong>1. Supabase Database &amp; Storage Setup</strong></summary>
@@ -386,7 +391,7 @@ Expand each step below to deploy your own autonomous \$0/month factory.
    ```bash
    cp .env.example .env
    # Populate SUPABASE_URL, SUPABASE_SERVICE_KEY, GEMINI_API_KEY, PIXABAY_API_KEY
-   python scripts/init_supabase_storage.py
+   python scripts/init_supabase_storage.py   # checks public 'clips' bucket & clips_queue (verify source_videos/system_state in Table Editor)
    python scripts/check_setup.py
    ```
 
@@ -395,7 +400,7 @@ Expand each step below to deploy your own autonomous \$0/month factory.
 <details>
 <summary><strong>2. Kaggle Private Secrets Dataset &amp; Headless Kernel</strong></summary>
 
-1. Create a **Private Kaggle Dataset** named `<kaggle-username>/<secrets-dataset>` containing a single file named `clipforge_env.txt`:
+1. Create a **Private Kaggle Dataset** named **exact slug `clipforge-secrets`** (`<kaggle-username>/clipforge-secrets` — Cell 3 reads `/kaggle/input/clipforge-secrets/`) containing a single file named `clipforge_env.txt`:
    ```env
    GEMINI_API_KEY=<YOUR_GEMINI_API_KEY>
    PIXABAY_API_KEY=<YOUR_PIXABAY_API_KEY>
@@ -409,7 +414,7 @@ Expand each step below to deploy your own autonomous \$0/month factory.
    TELEGRAM_BOT_TOKEN=<OPTIONAL_TELEGRAM_BOT_TOKEN>
    TELEGRAM_CHAT_ID=<OPTIONAL_TELEGRAM_CHAT_ID>
    ```
-2. Update `kaggle_kernel/kernel-metadata.json` with your own `"id": "<kaggle-username>/<kernel-slug>"` and `"dataset_sources": ["<kaggle-username>/<secrets-dataset>"]`.
+2. Update `kaggle_kernel/kernel-metadata.json` with your own `"id": "<kaggle-username>/<kernel-slug>"` and `"dataset_sources": ["<kaggle-username>/clipforge-secrets"]`. On forks, also update `REPO_URL` in Cell 1 of `kaggle_kernel/clipforge_kaggle.ipynb` and enable **Actions** on your fork.
 3. Note: Never commit `clipforge_env.txt` — it is explicitly blocked by `.gitignore`.
 4. For manual 1-click runs, open [`notebooks/kaggle_runner.ipynb`](notebooks/kaggle_runner.ipynb) (or [`notebooks/colab_runner.ipynb`](notebooks/colab_runner.ipynb) as a Colab T4 backup) with **Accelerator: GPU T4 × 2** and **Internet: On**.
 
@@ -426,7 +431,7 @@ In your fork/repo, open **Settings → Secrets and variables → Actions** and a
 - **Publishing Keys:** Only required for enabled platforms (`IG_*`, `YT_*`, `FB_*`)
 - **Autonomous Refill &amp; Alerts (Optional):** `KAGGLE_USERNAME`, `KAGGLE_KEY`, `KAGGLE_KERNEL_ID`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ALERT_EMAIL_FROM`, `ALERT_EMAIL_APP_PASSWORD`, `ALERT_EMAIL_TO`
 
-Test anytime from the **Actions** tab via `workflow_dispatch` with `dry_run: true`.
+Test anytime from the **Actions** tab via `workflow_dispatch` (inputs: `dry_run: true`, `max_per_run: "1"`). Manual runs bypass the IST window automatically.
 
 </details>
 
@@ -434,7 +439,7 @@ Test anytime from the **Actions** tab via `workflow_dispatch` with `dry_run: tru
 <summary><strong>4. Meta (Instagram &amp; Facebook Reels) &amp; YouTube API Setup</strong></summary>
 
 - **Instagram &amp; Facebook Reels (`EAA...` tokens):**
-  - `publisher/instagram_uploader.py` targets `https://graph.facebook.com/v21.0/{IG_USER_ID}/media` &amp; `/media_publish` (requiring a Facebook Page linked to an Instagram Professional account and a long-lived `EAA...` token with `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`).
+  - `publisher/instagram_uploader.py` targets `https://graph.facebook.com/v21.0/{IG_USER_ID}/media` &amp; `/media_publish` (requiring a Facebook Page linked to an Instagram Professional account and a long-lived/System User `EAA...` token with all 5 permissions: `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`).
   - `publisher/facebook_uploader.py` targets `https://graph.facebook.com/v22.0/{FB_PAGE_ID}/video_reels` (3-phase `start` → `rupload` → `finish`).
   - Both uploaders automatically strip accidental quotes, newlines, and whitespace, and emit redacted `[AUTH_DIAG ...]` metadata on `code 190` errors.
   - Note: `scripts/refresh_ig_token.py` is specifically for legacy Instagram Login API (`IGAA...`) tokens.
@@ -465,8 +470,8 @@ python run_pipeline.py --auto-source --max-clips 6 --interval-hours 2 --stop-aft
 python -m publisher.scheduler_worker --dry-run
 python scripts/autonomous_controller.py --dry-run
 
-# Inspect queue in IST (Asia/Kolkata), retry failures, or purge old rows
-python scripts/queue_status.py
+# Inspect queue in IST (Asia/Kolkata), limit rows, retry failures, or purge old rows
+python scripts/queue_status.py --limit 15
 python scripts/queue_status.py --retry-failed
 python scripts/queue_status.py --purge-old 14
 
