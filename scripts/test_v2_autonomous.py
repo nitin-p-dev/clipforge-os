@@ -397,7 +397,7 @@ def test_metadata_notebooks_workflow_and_url_parser() -> None:
     assert str(meta["is_private"]).lower() == "true"
     assert str(meta["enable_gpu"]).lower() == "true"
     assert str(meta["enable_internet"]).lower() == "true"
-    assert meta["dataset_sources"] == ["itsonetieal/clipforge-secrets"]
+    assert meta["dataset_sources"] == ["itsonetieal/clipforge-secrets", "itsonetieal/yt-cookies"]
 
     nb_kaggle_path = PROJECT_ROOT / "kaggle_kernel" / "clipforge_kaggle.ipynb"
     nb_copy_path = PROJECT_ROOT / "notebooks" / "clipforge_kaggle.ipynb"
@@ -455,10 +455,10 @@ def test_metadata_notebooks_workflow_and_url_parser() -> None:
 
     wf = yaml.safe_load((PROJECT_ROOT / ".github" / "workflows" / "autopost.yml").read_text(encoding="utf-8"))
     triggers = wf.get("on") or wf.get(True)
-    crons = [entry["cron"] for entry in triggers["schedule"]]
-    assert crons == ["30 5 * * *", "30 6,8,10,12,14,16 * * *"], f"Unexpected crons: {crons}"
+    assert "schedule" not in triggers and "workflow_dispatch" in triggers
+    assert "prewarm_only" in triggers["workflow_dispatch"]["inputs"]
     pub_step = next(s for s in wf["jobs"]["autopost"]["steps"] if s.get("id") == "publish_due_clips")
-    assert "30 5 * * *" in pub_step["if"]
+    assert "30 5 * * *" in pub_step["if"] and "inputs.prewarm_only" in pub_step["if"]
 
     assert extract_youtube_url("/add https://youtu.be/abc123") == "https://youtu.be/abc123"
     assert extract_youtube_url("Check https://www.youtube.com/watch?v=xyz999.") == "https://www.youtube.com/watch?v=xyz999"

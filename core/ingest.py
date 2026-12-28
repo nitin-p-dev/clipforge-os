@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
@@ -253,19 +254,127 @@ def extract_audio_wav(
     return output_resolved
 
 
-def _resolve_cookies_file(cookies_path: Path | None) -> Path | None:
-    if cookies_path is not None:
-        resolved = cookies_path.expanduser().resolve()
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Cookies file not found: {resolved}")
-        return resolved
+_NETSCAPE_COOKIE_HEADERS = (
+    "# Netscape HTTP Cookie File",
+    "# HTTP Cookie File",
+)
+_DEFAULT_COOKIE_MOUNT_DIRS: tuple[Path, ...] = (
+    Path("/kaggle/input/datasets/itsonetieal/yt-cookies"),
+    Path("/kaggle/input/yt-cookies"),
+)
+_KAGGLE_INPUT_ROOT = Path("/kaggle/input")
+_MAX_COOKIE_SCAN_DEPTH = 4
 
-    env_cookies = os.getenv("YT_COOKIES_PATH", "").strip()
-    if env_cookies:
-        resolved = Path(env_cookies).expanduser().resolve()
-        if resolved.is_file():
-            return resolved
-        raise FileNotFoundError(f"YT_COOKIES_PATH does not exist: {resolved}")
+
+def _check_netscape_cookies_file(path: Path) -> tuple[bool, int]:
+    """Validate Netscape header reading only line 1 in memory (zero content leak)."""
+    try:
+        if not path.is_file():
+            return False, 0
+        size_bytes = path.stat().st_size
+        if size_bytes <= 0:
+            return False, 0
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            first_line = fh.readline(512).lstrip("\ufeff").strip()
+        return first_line.startswith(_NETSCAPE_COOKIE_HEADERS), size_bytes
+    except OSError:
+        return False, 0
+
+
+def _iter_dir_txt_candidates(directory: Path) -> list[Path]:
+    """Return *.txt files inside ``directory``, preferring filenames containing 'cookie'."""
+    if not directory.is_dir():
+        return []
+    try:
+        txts = [p for p in directory.iterdir() if p.is_file() and p.suffix.lower() == ".txt"]
+    except OSError:
+        return []
+    return sorted(txts, key=lambda p: (0 if "cookie" in p.name.lower() else 1, p.name.lower()))
+
+
+def _scan_nested_cookies_txt(input_root: Path, max_depth: int = _MAX_COOKIE_SCAN_DEPTH) -> list[Path]:
+    """Scan ``input_root/**/cookies.txt`` up to ``max_depth`` levels safely."""
+    if not input_root.is_dir():
+        return []
+    matches: list[Path] = []
+    root_depth = len(input_root.parts)
+    for current, dirs, files in os.walk(input_root):
+        cur_path = Path(current)
+        depth = len(cur_path.parts) - root_depth
+        if depth >= max_depth:
+            dirs[:] = []
+        else:
+            dirs.sort()
+        for fname in files:
+            if fname.lower() == "cookies.txt":
+                matches.append(cur_path / fname)
+    return sorted(matches)
+
+
+def _validate_candidate_cookie_file(candidate: Path, seen: set[Path]) -> Path | None:
+    try:
+        key = candidate.resolve()
+    except OSError:
+        key = candidate
+    if key in seen:
+        return None
+    seen.add(key)
+
+    if not candidate.is_file():
+        return None
+    is_valid, size_bytes = _check_netscape_cookies_file(candidate)
+    if is_valid:
+        print(f"[COOKIES] Found valid Netscape cookies at {candidate} ({size_bytes} bytes)")
+        return candidate
+    print(f"[COOKIES][WARN] File at {candidate} is empty or missing Netscape header; skipping cookies")
+    return None
+
+
+def _resolve_cookies_file(
+    cookies_path: Path | None,
+    mount_dirs: tuple[Path, ...] = _DEFAULT_COOKIE_MOUNT_DIRS,
+    input_root: Path = _KAGGLE_INPUT_ROOT,
+) -> Path | None:
+    """Resolve a valid Netscape cookies file using strict 5-tier priority without leaks."""
+    seen: set[Path] = set()
+
+    # Priority 1: Explicit argument or COOKIES_PATH / YT_COOKIES_PATH env var
+    explicit_candidates: list[Path] = []
+    if cookies_path is not None:
+        explicit_candidates.append(cookies_path.expanduser())
+    for env_key in ("COOKIES_PATH", "YT_COOKIES_PATH"):
+        raw_env = os.getenv(env_key, "").strip()
+        if raw_env:
+            explicit_candidates.append(Path(raw_env).expanduser())
+
+    for cand in explicit_candidates:
+        if not cand.is_file():
+            print(f"[COOKIES][WARN] Configured cookies path not found: {cand}; checking fallbacks")
+            continue
+        validated = _validate_candidate_cookie_file(cand, seen)
+        if validated is not None:
+            return validated
+
+    # Priority 2 & 3: Verified dataset mount (/kaggle/input/datasets/itsonetieal/yt-cookies)
+    # Priority 4: Legacy mount fallback (/kaggle/input/yt-cookies)
+    for mount_dir in mount_dirs:
+        exact = mount_dir / "cookies.txt"
+        if exact.is_file():
+            validated = _validate_candidate_cookie_file(exact, seen)
+            if validated is not None:
+                return validated
+        for txt_cand in _iter_dir_txt_candidates(mount_dir):
+            validated = _validate_candidate_cookie_file(txt_cand, seen)
+            if validated is not None:
+                return validated
+
+    # Priority 5: Broad safe scan /kaggle/input/**/cookies.txt (depth-limited)
+    for nested_cand in _scan_nested_cookies_txt(input_root):
+        validated = _validate_candidate_cookie_file(nested_cand, seen)
+        if validated is not None:
+            return validated
+
+    print("[COOKIES] No cookies file found; continuing without cookies")
     return None
 
 
@@ -287,12 +396,19 @@ def _is_bot_check_error(exc: Exception) -> bool:
     return any(marker in msg for marker in _BOT_CHECK_MARKERS)
 
 
-def _prepare_writable_cookies(cookies_file: Path, job_dir: Path) -> Path:
-    """Copy cookies into job_dir so read-only mounts (e.g. /kaggle/input) never fail."""
-    tmp_cookies = job_dir / "yt_cookies_tmp.txt"
-    shutil.copy2(cookies_file, tmp_cookies)
+def _tmp_cookies_path() -> Path:
+    """Return private temp cookie path under /tmp (never under /kaggle/working/)."""
+    tmp_root = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    return tmp_root / "clipforge_yt_cookies.txt"
+
+
+def _prepare_writable_cookies(cookies_file: Path, _job_dir: Path | None = None) -> Path:
+    """Copy read-only cookies to /tmp/clipforge_yt_cookies.txt with 0600 permissions."""
+    tmp_cookies = _tmp_cookies_path()
+    tmp_cookies.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(cookies_file, tmp_cookies)
     try:
-        tmp_cookies.chmod(0o644)
+        os.chmod(tmp_cookies, 0o600)
     except OSError:
         pass
     return tmp_cookies
@@ -397,8 +513,9 @@ def _download_url_with_ytdlp(
                 f"({last_error}).\n"
                 "Fix options:\n"
                 "  1. Export browser cookies as Netscape cookies.txt, upload it to a "
-                "PRIVATE Kaggle dataset, and set COOKIES_PATH in Cell 1 "
-                "(e.g. '/kaggle/input/yt-cookies/cookies.txt').\n"
+                "PRIVATE Kaggle dataset, and mount it at "
+                "'/kaggle/input/datasets/itsonetieal/yt-cookies/cookies.txt' "
+                "(or legacy '/kaggle/input/yt-cookies/cookies.txt') or set COOKIES_PATH in Cell 1.\n"
                 "  2. Download the video locally, upload it to a Kaggle dataset, "
                 "and set LOCAL_VIDEO_PATH instead of VIDEO_URL."
             ) from last_error

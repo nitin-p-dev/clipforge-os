@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 cookies.txt
+*cookies*.txt
+*.cookies
+clipforge_yt_cookies*
 client_secret.json
 client_secrets.json
 token.json
