@@ -389,11 +389,29 @@ _BOT_CHECK_MARKERS = (
     "http error 429",
 )
 
+_RETRYABLE_CLIENT_MARKERS = (
+    "drm protected",
+    "requested format is not available",
+    "sabr",
+    "sign in",
+    "not a bot",
+    "403",
+    "unable to extract",
+)
+
 
 def _is_bot_check_error(exc: Exception) -> bool:
     """Return True when yt-dlp fails due to YouTube bot-check / sign-in gating."""
     msg = str(exc).lower()
     return any(marker in msg for marker in _BOT_CHECK_MARKERS)
+
+
+def _is_retryable_ytdlp_error(exc: Exception) -> bool:
+    """Return True for bot-check or false-positive YouTube client/DRM errors."""
+    if _is_bot_check_error(exc):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _RETRYABLE_CLIENT_MARKERS)
 
 
 def _tmp_cookies_path() -> Path:
@@ -453,11 +471,17 @@ def _download_url_with_ytdlp(
         ("default", None, cookies_file is not None, 0),
     ]
     if is_youtube:
-        attempts.append(("tv,web_embedded", ["tv", "web_embedded"], cookies_file is not None, 1))
+        if cookies_file is not None:
+            attempts.append(("tv,web_embedded", ["tv", "web_embedded"], True, 1))
+            attempts.append(("default_nocookies", None, False, 1))
+        else:
+            attempts.append(("tv,web_embedded", ["tv", "web_embedded"], False, 1))
+        attempts.append(("tv_simply,mweb", ["tv_simply", "mweb"], False, 1))
         attempts.append(("android,ios", ["android", "ios"], False, 1))
 
     info: dict[str, Any] | None = None
     last_error: Exception | None = None
+    attempt_errors: list[str] = []
     try:
         if cookies_file is not None:
             tmp_cookies = _prepare_writable_cookies(cookies_file, job_dir)
@@ -495,10 +519,14 @@ def _download_url_with_ytdlp(
                 break
             except Exception as exc:
                 last_error = exc
+                short_err = " ".join(str(exc).splitlines()).strip()[:180]
+                attempt_errors.append(
+                    f"{label}(cookies={'on' if use_cookies else 'off'}): {short_err}"
+                )
                 should_retry = (
                     idx + 1 < len(attempts)
                     and is_youtube
-                    and _is_bot_check_error(exc)
+                    and _is_retryable_ytdlp_error(exc)
                 )
                 if not should_retry:
                     break
@@ -507,10 +535,12 @@ def _download_url_with_ytdlp(
             tmp_cookies.unlink(missing_ok=True)
 
     if info is None:
+        attempts_summary = "\n".join(f"  - {line}" for line in attempt_errors)
         if last_error is not None and _is_bot_check_error(last_error):
             raise RuntimeError(
                 f"YouTube blocked datacenter IP after all fallback clients "
-                f"({last_error}).\n"
+                f"({len(attempt_errors)} attempt(s)):\n"
+                f"{attempts_summary}\n"
                 "Fix options:\n"
                 "  1. Export browser cookies as Netscape cookies.txt, upload it to a "
                 "PRIVATE Kaggle dataset, and mount it at "
@@ -518,6 +548,11 @@ def _download_url_with_ytdlp(
                 "(or legacy '/kaggle/input/yt-cookies/cookies.txt') or set COOKIES_PATH in Cell 1.\n"
                 "  2. Download the video locally, upload it to a Kaggle dataset, "
                 "and set LOCAL_VIDEO_PATH instead of VIDEO_URL."
+            ) from last_error
+        if last_error is not None and attempt_errors and _is_retryable_ytdlp_error(last_error):
+            raise RuntimeError(
+                f"yt-dlp failed after trying all fallback clients "
+                f"({len(attempt_errors)} attempt(s)):\n{attempts_summary}"
             ) from last_error
         if last_error is not None:
             raise last_error

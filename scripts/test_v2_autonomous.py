@@ -837,6 +837,90 @@ def test_head_of_line_unblocking_and_ist_window_cap() -> None:
     print("[PASS] (h) Head-of-line queue unblocking, IST window guard, 00:00 IST reset & peak slot snap verified.")
 
 
+def test_ytdlp_drm_false_positive_fallback() -> None:
+    import types
+    import core.ingest as ing
+
+    dummy_token = "FAKE_COOKIE_NEVER_LEAK_999"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        job_dir = tmp_path / "job_drm"
+        job_dir.mkdir()
+        cookie_src = tmp_path / "cookies.txt"
+        cookie_src.write_text(
+            f"# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tSID\t{dummy_token}\n",
+            encoding="utf-8",
+        )
+
+        # Case 1: DRM on client #1 (cookies) + format unavailable on #2 (cookies) -> succeeds on #3 (cookie-less default)
+        calls: list[tuple[Any, bool]] = []
+
+        class _FakeYDLRecover:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                self.opts = opts
+                calls.append((opts.get("extractor_args"), "cookiefile" in opts))
+
+            def __enter__(self) -> "_FakeYDLRecover":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+                if len(calls) == 1:
+                    raise RuntimeError("ERROR: [youtube] j6ylwlS3QKk: This video is DRM protected")
+                if len(calls) == 2:
+                    raise RuntimeError("ERROR: Requested format is not available. Use --list-formats")
+                (job_dir / "source.mp4").write_bytes(b"mp4")
+                return {"title": "Recovered Video", "uploader": "Channel"}
+
+        with patch.dict(sys.modules, {"yt_dlp": types.SimpleNamespace(YoutubeDL=_FakeYDLRecover)}):
+            vpath, title, _ = ing._download_url_with_ytdlp(
+                "https://youtu.be/j6ylwlS3QKk", job_dir, cookie_src, 1080, True
+            )
+
+        assert vpath.name == "source.mp4" and title == "Recovered Video"
+        assert calls == [
+            (None, True),
+            ({"youtube": {"player_client": ["tv", "web_embedded"]}}, True),
+            (None, False),
+        ], f"Unexpected fallback sequence: {calls}"
+        assert not ing._tmp_cookies_path().exists()
+
+        # Case 2: All 5 clients fail -> concise summary of all attempted clients, zero cookie leak
+        all_calls: list[bool] = []
+
+        class _FakeYDLAllFail:
+            def __init__(self, opts: dict[str, Any]) -> None:
+                all_calls.append("cookiefile" in opts)
+
+            def __enter__(self) -> "_FakeYDLAllFail":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+                raise RuntimeError("ERROR: [youtube] j6ylwlS3QKk: This video is DRM protected")
+
+        with patch.dict(sys.modules, {"yt_dlp": types.SimpleNamespace(YoutubeDL=_FakeYDLAllFail)}):
+            try:
+                ing._download_url_with_ytdlp(
+                    "https://youtu.be/j6ylwlS3QKk", job_dir, cookie_src, 1080, True
+                )
+                raise AssertionError("Expected RuntimeError when all clients fail")
+            except RuntimeError as exc:
+                msg = str(exc)
+                assert "5 attempt(s)" in msg
+                for label in ("default(cookies=on)", "tv,web_embedded(cookies=on)", "default_nocookies(cookies=off)", "tv_simply,mweb(cookies=off)", "android,ios(cookies=off)"):
+                    assert label in msg, f"Missing {label} in summary: {msg}"
+                assert dummy_token not in msg
+        assert all_calls == [True, True, False, False, False]
+        assert not ing._tmp_cookies_path().exists()
+
+    print("[PASS] (i) False-positive DRM fallback to cookie-less client & 5-client error summary verified.")
+
+
 def main() -> int:
     print("=" * 72)
     print("ClipForge-OS v2 Autonomous Factory Verification Suite")
@@ -849,6 +933,7 @@ def main() -> int:
     test_metadata_notebooks_workflow_and_url_parser()
     test_meta_endpoints_token_normalization_and_skipped_promotion()
     test_head_of_line_unblocking_and_ist_window_cap()
+    test_ytdlp_drm_false_positive_fallback()
     print("=" * 72)
     print("All v2 autonomous factory tests PASSED.")
     return 0
