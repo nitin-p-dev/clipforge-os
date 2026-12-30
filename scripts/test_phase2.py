@@ -69,7 +69,7 @@ def test_imports_and_requirements() -> None:
     import run_pipeline  # noqa: F401
 
     req_text = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
-    for pkg in ("google-genai", "faster-whisper", "yt-dlp", "av>=12.0.0", "pydantic", "rich"):
+    for pkg in ("google-genai", "groq", "yt-dlp", "pydantic", "rich"):
         assert pkg in req_text, f"Missing '{pkg}' in requirements.txt"
 
     # Verify deterministic job_id works for both URLs and local paths

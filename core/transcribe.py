@@ -1,33 +1,35 @@
-"""Phase 2 GPU/CPU speech transcription with word-level timestamps and JSON caching."""
+"""Phase 2 speech transcription via Groq Whisper API with word-level timings and JSON cache."""
 
 from __future__ import annotations
 
-import ctypes
 import json
 import logging
 import os
-import site
 import subprocess
-import sys
 import tempfile
 import wave
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
-from core.ingest import find_ffmpeg_binary
+from core.ingest import find_ffmpeg_binary, find_ffprobe_binary
 
 logger = logging.getLogger(__name__)
 
-# Hold RTLD_GLOBAL handles for the process lifetime so GC never unloads CUDA libs.
-_CUDA_PRELOADED_HANDLES: list[ctypes.CDLL] = []
-_CUDA_PRELOAD_DONE = False
+GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"
+GROQ_ALLOWED_MODELS = {
+    "whisper-large-v3-turbo",
+    "whisper-large-v3",
+    "distil-whisper-large-v3-en",
+}
+GROQ_MAX_AUDIO_BYTES = 24 * 1024 * 1024  # Safely under Groq's 25 MB upload limit
+GROQ_CHUNK_SECONDS = 1800  # 30-minute chunks when splitting oversized audio
 
 
 class WordTimestamp(BaseModel):
-    """Single word timing emitted by faster-whisper for exact karaoke & cut snapping."""
+    """Single word timing emitted by Groq Whisper for exact karaoke & cut snapping."""
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -115,152 +117,18 @@ class TranscriptResult(BaseModel):
         return self
 
 
-def _discover_cuda_lib_dirs() -> list[Path]:
-    """Locate NVIDIA CUDA 12 pip library dirs and /usr/local/cuda*/lib64 on Linux."""
-    candidates: list[Path] = []
-    site_roots: list[str] = []
-    try:
-        site_roots.extend(site.getsitepackages())
-    except Exception:
-        pass
-    try:
-        user_site = site.getusersitepackages()
-        if isinstance(user_site, str):
-            site_roots.append(user_site)
-    except Exception:
-        pass
-
-    for root_str in site_roots:
-        nvidia_root = Path(root_str) / "nvidia"
-        if nvidia_root.is_dir():
-            for lib_dir in sorted(nvidia_root.glob("*/lib")):
-                if lib_dir.is_dir():
-                    candidates.append(lib_dir)
-
-    for pkg_name in ("nvidia.cublas", "nvidia.cudnn"):
-        try:
-            mod = __import__(pkg_name, fromlist=["__path__"])
-            for pkg_path in getattr(mod, "__path__", []):
-                lib_dir = Path(pkg_path) / "lib"
-                if lib_dir.is_dir():
-                    candidates.append(lib_dir)
-        except Exception:
-            pass
-
-    usr_local = Path("/usr/local")
-    if usr_local.is_dir():
-        for cuda_lib in sorted(usr_local.glob("cuda*/lib64")):
-            if cuda_lib.is_dir():
-                candidates.append(cuda_lib)
-
-    deduped: list[Path] = []
-    seen: set[str] = set()
-    for p in candidates:
-        key = str(p.resolve()) if p.exists() else str(p)
-        if key not in seen:
-            seen.add(key)
-            deduped.append(p)
-    return deduped
-
-
-def _preload_cuda_libs() -> list[str]:
-    """Preload CUDA 12 cuBLAS/cuDNN shared libs on Linux via RTLD_GLOBAL."""
-    global _CUDA_PRELOAD_DONE
-    if not sys.platform.startswith("linux") or _CUDA_PRELOAD_DONE:
-        return []
-    _CUDA_PRELOAD_DONE = True
-
-    lib_dirs = _discover_cuda_lib_dirs()
-    if lib_dirs:
-        existing = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p]
-        merged: list[str] = []
-        for entry in [str(d) for d in lib_dirs] + existing:
-            if entry not in merged:
-                merged.append(entry)
-        os.environ["LD_LIBRARY_PATH"] = ":".join(merged)
-
-    def _load_one(so_path: Path, loaded: list[str], seen_paths: set[str]) -> None:
-        key = str(so_path)
-        if key in seen_paths:
-            return
-        try:
-            handle = ctypes.CDLL(key, mode=ctypes.RTLD_GLOBAL)
-            _CUDA_PRELOADED_HANDLES.append(handle)
-            seen_paths.add(key)
-            loaded.append(so_path.name)
-        except OSError:
-            pass
-
-    loaded_names: list[str] = []
-    seen_paths: set[str] = set()
-
-    # Load strictly in dependency order: libcublasLt -> libcublas -> libcudnn*.
-    for pattern in ("libcublasLt.so.12", "libcublas.so.12"):
-        for lib_dir in lib_dirs:
-            match = lib_dir / pattern
-            if match.is_file():
-                _load_one(match, loaded_names, seen_paths)
-
-    cudnn_matches: list[Path] = []
-    for lib_dir in lib_dirs:
-        cudnn_matches.extend(sorted(p for p in lib_dir.glob("libcudnn*.so.*") if p.is_file()))
-    # Base libcudnn.so.* before specialized sub-libraries (ops/cnn/graph/etc.)
-    cudnn_matches.sort(key=lambda p: (0 if p.name.startswith("libcudnn.so") else 1, p.name))
-    for match in cudnn_matches:
-        _load_one(match, loaded_names, seen_paths)
-
-    if loaded_names:
-        logger.info("Preloaded CUDA 12 shared libs: %s", ", ".join(loaded_names))
-    return loaded_names
-
-
-def _is_cuda_runtime_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(
-        token in msg
-        for token in ("libcublas", "libcudnn", "cuda", "cudnn", "cublas", "driver version")
-    )
-
-
-def detect_compute_device() -> str:
-    """Detect whether CUDA GPU inference is available, otherwise return 'cpu'."""
-    try:
-        import ctranslate2  # type: ignore[import-untyped]
-
-        if ctranslate2.get_cuda_device_count() > 0:
-            return "cuda"
-    except Exception:
-        pass
-
-    try:
-        import torch  # type: ignore[import-untyped]
-
-        if torch.cuda.is_available():
-            return "cuda"
-    except Exception:
-        pass
-
-    return "cpu"
-
-
-def resolve_whisper_settings(
-    model_size: Optional[str] = None,
-    device: str = "auto",
-    compute_type: Optional[str] = None,
-) -> tuple[str, str, str]:
-    """Resolve (device, compute_type, model_size) cleanly for T4 GPU or local CPU."""
-    resolved_device = detect_compute_device() if device == "auto" else device.lower()
-    env_model = os.getenv("WHISPER_MODEL", "").strip() or None
-
-    if resolved_device == "cuda":
-        resolved_compute = compute_type or "float16"
-        resolved_model = model_size or env_model or "medium"
-    else:
-        resolved_device = "cpu"
-        resolved_compute = compute_type or "int8"
-        resolved_model = model_size or env_model or "base"
-
-    return resolved_device, resolved_compute, resolved_model
+def resolve_groq_whisper_model(model_size: Optional[str] = None) -> str:
+    """Resolve Groq Whisper model, defaulting safely to ``whisper-large-v3-turbo``."""
+    candidate = (model_size or os.getenv("WHISPER_MODEL", "")).strip()
+    if candidate in GROQ_ALLOWED_MODELS:
+        return candidate
+    if candidate:
+        logger.info(
+            "Ignoring non-Groq WHISPER_MODEL '%s'; using '%s'.",
+            candidate,
+            GROQ_DEFAULT_MODEL,
+        )
+    return GROQ_DEFAULT_MODEL
 
 
 def load_transcript_cache(cache_path: Path) -> TranscriptResult:
@@ -302,12 +170,7 @@ def _decode_pcm16_wav(wav_path: Path) -> tuple[np.ndarray, int]:
 
 
 def load_wav_as_float32(audio_path: Path, target_sample_rate: int = 16000) -> np.ndarray:
-    """Load audio into a 1D float32 array in [-1.0, 1.0], bypassing PyAV completely.
-
-    Reads 16kHz mono PCM16 WAV directly via stdlib ``wave`` + ``numpy``. If the
-    input sample rate, format, or sample width differs, transparently resamples
-    via FFmpeg to a temporary 16kHz mono PCM16 WAV first.
-    """
+    """Load audio into a 1D float32 array in [-1.0, 1.0] using stdlib wave + numpy."""
     resolved = audio_path.resolve()
     if not resolved.is_file():
         raise FileNotFoundError(f"Audio file not found: {resolved}")
@@ -354,23 +217,213 @@ def load_wav_as_float32(audio_path: Path, target_sample_rate: int = 16000) -> np
     return audio_array
 
 
+def extract_compressed_mp3_for_groq(input_path: Path, output_mp3: Path) -> Path:
+    """Extract 16kHz mono 32kbps MP3 optimized for Groq Whisper's 25 MB upload limit."""
+    ffmpeg_exe = find_ffmpeg_binary()
+    output_mp3.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        str(input_path.resolve()),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "32k",
+        str(output_mp3.resolve()),
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0 or not output_mp3.is_file() or output_mp3.stat().st_size == 0:
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        raise RuntimeError(
+            f"FFmpeg MP3 extraction for Groq failed (exit {proc.returncode}): {stderr_tail}"
+        )
+    return output_mp3.resolve()
+
+
+def _probe_audio_duration_sec(audio_path: Path) -> float:
+    """Return exact duration in seconds using ffprobe, or 0.0 if unavailable."""
+    ffprobe_exe = find_ffprobe_binary()
+    if not ffprobe_exe:
+        return 0.0
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_exe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(audio_path.resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return max(0.0, float(proc.stdout.strip()))
+    except Exception:
+        pass
+    return 0.0
+
+
+def split_audio_into_chunks(
+    audio_mp3: Path,
+    chunks_dir: Path,
+    max_bytes: int = GROQ_MAX_AUDIO_BYTES,
+    chunk_seconds: int = GROQ_CHUNK_SECONDS,
+) -> list[Path]:
+    """Return ``[audio_mp3]`` if <= ``max_bytes`` else split into ``chunk_seconds`` MP3 parts."""
+    if audio_mp3.stat().st_size <= max_bytes:
+        return [audio_mp3]
+
+    ffmpeg_exe = find_ffmpeg_binary()
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    pattern = str((chunks_dir / "chunk_%03d.mp3").resolve())
+    cmd = [
+        ffmpeg_exe,
+        "-y",
+        "-i",
+        str(audio_mp3.resolve()),
+        "-f",
+        "segment",
+        "-segment_time",
+        str(chunk_seconds),
+        "-c",
+        "copy",
+        pattern,
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    chunks = sorted(p for p in chunks_dir.glob("chunk_*.mp3") if p.stat().st_size > 0)
+    if proc.returncode != 0 or not chunks:
+        stderr_tail = (proc.stderr or "").strip()[-400:]
+        raise RuntimeError(
+            f"FFmpeg audio chunking failed (exit {proc.returncode}): {stderr_tail}"
+        )
+    return chunks
+
+
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def parse_groq_verbose_response(
+    response: Any,
+    offset_sec: float = 0.0,
+    next_segment_id: int = 0,
+) -> tuple[list[TranscriptSegment], list[WordTimestamp], str, float]:
+    """Map Groq ``verbose_json`` payload into our segment + word models with offset applied."""
+    raw_language = str(_get_field(response, "language", "") or "unknown").strip() or "unknown"
+    raw_duration = float(_get_field(response, "duration", 0.0) or 0.0)
+    raw_segments = _get_field(response, "segments", None) or []
+    raw_words = _get_field(response, "words", None) or []
+
+    parsed_words: list[WordTimestamp] = []
+    for rw in raw_words:
+        token = str(_get_field(rw, "word", "") or "").strip()
+        if not token:
+            continue
+        w_start = round(max(0.0, float(_get_field(rw, "start", 0.0) or 0.0) + offset_sec), 3)
+        w_end = round(max(w_start, float(_get_field(rw, "end", w_start) or 0.0) + offset_sec), 3)
+        parsed_words.append(WordTimestamp(word=token, start=w_start, end=w_end, probability=1.0))
+
+    parsed_segments: list[TranscriptSegment] = []
+    seg_id = next_segment_id
+    for rs in raw_segments:
+        text = str(_get_field(rs, "text", "") or "").strip()
+        s_start = round(max(0.0, float(_get_field(rs, "start", 0.0) or 0.0) + offset_sec), 3)
+        s_end = round(max(s_start, float(_get_field(rs, "end", s_start) or 0.0) + offset_sec), 3)
+        if not text:
+            continue
+        parsed_segments.append(
+            TranscriptSegment(
+                id=seg_id,
+                start=s_start,
+                end=s_end,
+                text=text,
+                words=[],
+            )
+        )
+        seg_id += 1
+
+    # Fallback if API returned text/words without segments
+    if not parsed_segments:
+        full_text = str(_get_field(response, "text", "") or "").strip()
+        if full_text or parsed_words:
+            s_start = parsed_words[0].start if parsed_words else round(offset_sec, 3)
+            s_end = (
+                parsed_words[-1].end
+                if parsed_words
+                else round(offset_sec + max(0.0, raw_duration), 3)
+            )
+            parsed_segments.append(
+                TranscriptSegment(
+                    id=seg_id,
+                    start=s_start,
+                    end=max(s_start, s_end),
+                    text=full_text or " ".join(w.word for w in parsed_words),
+                    words=list(parsed_words),
+                )
+            )
+    elif parsed_words:
+        # Attach each top-level Groq word to its matching (or nearest) segment
+        seg_idx = 0
+        last_idx = len(parsed_segments) - 1
+        for wt in parsed_words:
+            w_mid = 0.5 * (wt.start + wt.end)
+            while seg_idx < last_idx and w_mid > parsed_segments[seg_idx].end + 0.05:
+                seg_idx += 1
+            parsed_segments[seg_idx].words.append(wt)
+
+    if raw_duration <= 0.0:
+        if parsed_segments:
+            raw_duration = max(0.0, parsed_segments[-1].end - offset_sec)
+        elif parsed_words:
+            raw_duration = max(0.0, parsed_words[-1].end - offset_sec)
+
+    return parsed_segments, parsed_words, raw_language, raw_duration
+
+
 def transcribe_audio(
     audio_path: Path,
     model_size: Optional[str] = None,
-    device: str = "auto",
-    compute_type: Optional[str] = None,
+    device: str = "auto",  # Kept for signature compatibility; Groq API runs in cloud.
+    compute_type: Optional[str] = None,  # Kept for signature compatibility.
     language: Optional[str] = None,
     cache_path: Optional[Path] = None,
     use_cache: bool = True,
     force_recompute: bool = False,
+    api_key: Optional[str] = None,
+    groq_client: Any = None,
 ) -> TranscriptResult:
-    """Transcribe a 16kHz WAV file via faster-whisper with millisecond word timings.
+    """Transcribe audio via Groq Whisper API (``whisper-large-v3-turbo``) with word timings.
 
-    Automatically selects ``cuda`` + ``float16`` (``medium`` or ``WHISPER_MODEL``)
-    when a GPU is present and falls back to ``cpu`` + ``int8`` (``base``) locally.
-    Caches structured output to ``work/<job_id>/transcript.json`` so re-runs skip
-    re-transcription.
+    Compresses input to 16kHz mono 32kbps MP3, splits into 30-minute chunks if >24 MB,
+    offsets all segment/word timestamps accurately, and caches UTF-8 JSON to
+    ``work/<job_id>/transcript.json``.
     """
+    del device, compute_type
     audio_resolved = audio_path.resolve()
     resolved_cache = (
         cache_path.resolve()
@@ -382,111 +435,77 @@ def transcribe_audio(
         return load_transcript_cache(resolved_cache)
 
     if not audio_resolved.is_file():
-        raise FileNotFoundError(f"Audio WAV file not found: {audio_resolved}")
+        raise FileNotFoundError(f"Audio file not found: {audio_resolved}")
 
-    _preload_cuda_libs()
+    resolved_model = resolve_groq_whisper_model(model_size)
+    client = groq_client
+    if client is None:
+        resolved_key = (api_key or os.getenv("GROQ_API_KEY") or "").strip()
+        if not resolved_key or "PASTE_YOUR_" in resolved_key:
+            raise RuntimeError(
+                "GROQ_API_KEY is missing or still a placeholder. "
+                "Add GROQ_API_KEY to .env or clipforge_env.txt."
+            )
+        try:
+            from groq import Groq  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise RuntimeError("groq SDK is not installed. Run: pip install -r requirements.txt") from exc
+        client = Groq(api_key=resolved_key)
 
-    try:
-        from faster_whisper import WhisperModel  # type: ignore[import-untyped]
-    except ImportError as exc:
-        raise RuntimeError(
-            "faster-whisper is not installed. Run: pip install -r requirements.txt"
-        ) from exc
+    all_segments: list[TranscriptSegment] = []
+    all_words: list[WordTimestamp] = []
+    detected_language = language or "unknown"
+    cumulative_offset = 0.0
 
-    resolved_device, resolved_compute, resolved_model = resolve_whisper_settings(
-        model_size=model_size,
-        device=device,
-        compute_type=compute_type,
-    )
-
-    audio_array = load_wav_as_float32(audio_resolved, target_sample_rate=16000)
-
-    def _run_whisper(run_device: str, run_compute: str) -> tuple[list[TranscriptSegment], list[WordTimestamp], object]:
-        model = WhisperModel(
-            resolved_model,
-            device=run_device,
-            compute_type=run_compute,
+    with tempfile.TemporaryDirectory(prefix="clipforge_groq_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        compressed_mp3 = extract_compressed_mp3_for_groq(audio_resolved, tmp_root / "audio.mp3")
+        mp3_mb = compressed_mp3.stat().st_size / (1024 * 1024)
+        chunks = split_audio_into_chunks(compressed_mp3, tmp_root / "chunks")
+        print(
+            f"  [GROQ] Model={resolved_model} | Audio={mp3_mb:.2f} MB | "
+            f"Chunks={len(chunks)}"
         )
-        # Pass raw 16kHz mono float32 waveform directly to bypass older PyAV metadata_errors bugs.
-        segments_iter, tx_info = model.transcribe(
-            audio_array,
-            language=language,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-            beam_size=5,
-        )
-        segs_out: list[TranscriptSegment] = []
-        words_out: list[WordTimestamp] = []
-        for idx, seg in enumerate(segments_iter):
-            seg_words: list[WordTimestamp] = []
-            raw_words = getattr(seg, "words", None) or []
-            for raw_w in raw_words:
-                token = (raw_w.word or "").strip()
-                if not token:
-                    continue
-                w_start = round(max(0.0, float(raw_w.start)), 3)
-                w_end = round(max(w_start, float(raw_w.end)), 3)
-                w_prob = min(
-                    1.0,
-                    max(0.0, round(float(getattr(raw_w, "probability", 1.0)), 4)),
-                )
-                wt = WordTimestamp(word=token, start=w_start, end=w_end, probability=w_prob)
-                seg_words.append(wt)
-                words_out.append(wt)
 
-            seg_text = (seg.text or "").strip()
-            if not seg_text and not seg_words:
-                continue
-            s_start = round(max(0.0, float(seg.start)), 3)
-            s_end = round(max(s_start, float(seg.end)), 3)
-            segs_out.append(
-                TranscriptSegment(
-                    id=idx,
-                    start=s_start,
-                    end=s_end,
-                    text=seg_text,
-                    words=seg_words,
-                )
-            )
-        return segs_out, words_out, tx_info
+        for idx, chunk_path in enumerate(chunks, start=1):
+            create_kwargs: dict[str, Any] = {
+                "file": (chunk_path.name, chunk_path.read_bytes()),
+                "model": resolved_model,
+                "response_format": "verbose_json",
+                "timestamp_granularities": ["word", "segment"],
+            }
+            if language:
+                create_kwargs["language"] = language
 
-    try:
-        parsed_segments, flat_words, info = _run_whisper(resolved_device, resolved_compute)
-    except Exception as exc:
-        if resolved_device == "cuda" and _is_cuda_runtime_error(exc):
-            logger.warning(
-                "CUDA transcription failed (%s); falling back cleanly to cpu/int8.",
-                exc,
+            response = client.audio.transcriptions.create(**create_kwargs)
+            chunk_segs, chunk_words, chunk_lang, resp_dur = parse_groq_verbose_response(
+                response=response,
+                offset_sec=cumulative_offset,
+                next_segment_id=len(all_segments),
             )
-            print(
-                f"[WARN] CUDA transcription failed ({exc}); "
-                "falling back cleanly to CPU (int8)..."
-            )
-            resolved_device = "cpu"
-            resolved_compute = "int8"
-            parsed_segments, flat_words, info = _run_whisper(resolved_device, resolved_compute)
-        else:
-            raise
+            all_segments.extend(chunk_segs)
+            all_words.extend(chunk_words)
+            if idx == 1 and chunk_lang != "unknown":
+                detected_language = chunk_lang
 
-    duration_sec = float(getattr(info, "duration", 0.0) or 0.0)
-    if duration_sec <= 0.0 and parsed_segments:
-        duration_sec = parsed_segments[-1].end
-    if duration_sec <= 0.0:
-        raise RuntimeError(f"Transcription produced zero duration for: {audio_resolved}")
+            probed_dur = _probe_audio_duration_sec(chunk_path)
+            chunk_dur = probed_dur if probed_dur > 0.0 else resp_dur
+            cumulative_offset = round(cumulative_offset + max(0.0, chunk_dur), 3)
+
+    if cumulative_offset <= 0.0 and all_segments:
+        cumulative_offset = all_segments[-1].end
+    if cumulative_offset <= 0.0:
+        raise RuntimeError(f"Groq transcription produced zero duration for: {audio_resolved}")
 
     result = TranscriptResult(
-        language=str(getattr(info, "language", "unknown") or "unknown"),
-        language_probability=min(
-            1.0,
-            max(0.0, round(float(getattr(info, "language_probability", 1.0) or 0.0), 4)),
-        ),
-        duration_sec=round(duration_sec, 3),
+        language=detected_language,
+        language_probability=1.0,
+        duration_sec=round(cumulative_offset, 3),
         model_used=resolved_model,
-        device_used=resolved_device,
-        compute_type_used=resolved_compute,
-        segments=parsed_segments,
-        words=flat_words,
+        device_used="groq_api",
+        compute_type_used="cloud",
+        segments=all_segments,
+        words=all_words,
     )
 
     if use_cache:

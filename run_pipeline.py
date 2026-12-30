@@ -14,7 +14,7 @@ from rich.table import Table
 
 from core.config import Settings, get_settings, is_configured_value
 from core.director import direct_clips_with_exhaustion, generate_clip_manifest
-from core.ingest import ingest_source
+from core.ingest import PermanentSourceError, ingest_source, is_permanent_source_error
 from core.models import ClipManifest, TransformConfig
 from core.notifier import send_alert
 from core.renderer import render_job_clips
@@ -178,6 +178,13 @@ def _run_live_pipeline(
     stop_after: str | None,
 ) -> int:
     # Check only keys needed for the requested stage scope.
+    if stop_after not in {"ingest"}:
+        if not is_configured_value(settings.groq_api_key):
+            console.print(
+                "[ERROR] GROQ_API_KEY is missing or still a placeholder in .env / secrets.",
+                style="bold red",
+            )
+            return 1
     if stop_after not in {"ingest", "transcribe"}:
         if not is_configured_value(settings.gemini_api_key):
             console.print(
@@ -208,7 +215,7 @@ def _run_live_pipeline(
 
     # Stage 2: Word-Level Transcription
     transcript_cache = ingested.job_dir / "transcript.json"
-    cache_label = "loading cache" if transcript_cache.is_file() else "running faster-whisper"
+    cache_label = "loading cache" if transcript_cache.is_file() else "calling Groq Whisper API"
     console.print(
         f"[bold cyan][2/3 Transcribe][/bold cyan] {cache_label} -> {transcript_cache}"
     )
@@ -216,6 +223,7 @@ def _run_live_pipeline(
         audio_path=ingested.audio_path,
         model_size=settings.whisper_model,
         cache_path=transcript_cache,
+        api_key=settings.groq_api_key,
     )
     console.print(
         f"  Language: {transcript.language} ({transcript.language_probability:.2f}) | "
@@ -369,6 +377,8 @@ def _run_auto_source_pipeline(
     bridge = SupabaseBridge(settings)
     max_switches = 1
     switches_used = 0
+    max_permanent_skips = 5
+    permanent_skips_used = 0
     active_source = None
 
     try:
@@ -388,12 +398,41 @@ def _run_auto_source_pipeline(
             settings.paths.ensure_runtime_dirs()
             effective_cookies = cookies_path if cookies_path is not None else settings.yt_cookies_path
 
-            # 1. Ingest
-            ingested = ingest_source(
-                source=active_source.youtube_url,
-                work_root=settings.paths.work_dir,
-                cookies_path=effective_cookies,
-            )
+            # 1. Ingest (auto-skip permanent YouTube errors -> mark FAILED & advance FIFO)
+            try:
+                ingested = ingest_source(
+                    source=active_source.youtube_url,
+                    work_root=settings.paths.work_dir,
+                    cookies_path=effective_cookies,
+                )
+            except Exception as exc:
+                if isinstance(exc, PermanentSourceError) or is_permanent_source_error(exc):
+                    err_brief = " ".join(str(exc).splitlines()).strip()[:500]
+                    bridge.update_source_video_progress(
+                        source_id=active_source.id,
+                        status="FAILED",
+                        last_error=err_brief,
+                    )
+                    send_alert(
+                        "Source Video Skipped (Permanent Error)",
+                        f"Video id={active_source.id} ({active_source.youtube_url}) hit a permanent error "
+                        f"and was marked FAILED.\nError: {err_brief[:300]}",
+                        level="WARN",
+                        settings=settings,
+                    )
+                    console.print(
+                        f"[yellow]Video id={active_source.id} hit permanent error; "
+                        "marked FAILED and checking next QUEUED video...[/yellow]"
+                    )
+                    permanent_skips_used += 1
+                    if permanent_skips_used <= max_permanent_skips:
+                        continue
+                    console.print(
+                        f"[red]Reached permanent-skip safety limit ({max_permanent_skips}). Stopping run.[/red]"
+                    )
+                    return 0
+                raise
+
             console.print(
                 f"  Job ID: {ingested.job_id} | Title: {ingested.title} | "
                 f"{ingested.width}x{ingested.height} @ {ingested.fps}fps | "
@@ -402,12 +441,13 @@ def _run_auto_source_pipeline(
             if stop_after == "ingest":
                 return 0
 
-            # 2. Transcribe
+            # 2. Transcribe via Groq Whisper API
             transcript_cache = ingested.job_dir / "transcript.json"
             transcript = transcribe_audio(
                 audio_path=ingested.audio_path,
                 model_size=settings.whisper_model,
                 cache_path=transcript_cache,
+                api_key=settings.groq_api_key,
             )
             console.print(
                 f"  Language: {transcript.language} | Segments: {len(transcript.segments)} | "

@@ -1,4 +1,4 @@
-"""Phase 3 GPU/CPU composite renderer assembling final 1080x1920 transformative MP4s."""
+"""Phase 3 CPU composite renderer assembling final 1080x1920 transformative MP4s (libx264)."""
 
 from __future__ import annotations
 
@@ -32,7 +32,6 @@ DEFAULT_MAX_CLIP_SIZE_MB = 44.0
 HARD_MAX_CLIP_SIZE_MB = 45.0
 REENCODE_TARGET_MB = 38.0
 TARGET_AUDIO_BITRATE_KBPS = 128
-_NVENC_CACHE: bool | None = None
 
 
 class RenderedClip(BaseModel):
@@ -61,50 +60,9 @@ def _escape_ffmpeg_filter_path(path: Path) -> str:
 
 
 def detect_nvenc_support(force_recheck: bool = False) -> bool:
-    """Probe FFmpeg + CUDA driver for working ``h264_nvenc`` support (cached)."""
-    global _NVENC_CACHE
-    if _NVENC_CACHE is not None and not force_recheck:
-        return _NVENC_CACHE
-
-    try:
-        ffmpeg_exe = find_ffmpeg_binary()
-        enc_proc = subprocess.run(
-            [ffmpeg_exe, "-hide_banner", "-encoders"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-        )
-        if "h264_nvenc" not in (enc_proc.stdout or ""):
-            _NVENC_CACHE = False
-            return False
-
-        probe_proc = subprocess.run(
-            [
-                ffmpeg_exe,
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "color=black:s=256x256:r=30:d=0.1",
-                "-c:v",
-                "h264_nvenc",
-                "-f",
-                "null",
-                "-",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-        _NVENC_CACHE = probe_proc.returncode == 0
-        return _NVENC_CACHE
-    except Exception:
-        _NVENC_CACHE = False
-        return False
+    """CPU-only pipeline compatibility stub (always returns False; uses libx264)."""
+    del force_recheck
+    return False
 
 
 def _has_custom_fonts(fonts_dir: Path | None) -> bool:
@@ -160,6 +118,8 @@ def compress_mp4_to_target_size(
         "high",
         "-pix_fmt",
         "yuv420p",
+        "-threads",
+        "0",
         "-c:a",
         "aac",
         "-b:a",
@@ -191,35 +151,16 @@ def compress_mp4_to_target_size(
 
 
 def _encoder_args(encoder: str, fps: int, max_video_kbps: int) -> list[str]:
+    """Build CPU libx264 encoding arguments optimized for 1080x1920 Shorts/Reels."""
+    del encoder
     bufsize_kbps = max_video_kbps * 2
-    if encoder == "h264_nvenc":
-        return [
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p4",
-            "-rc",
-            "vbr",
-            "-cq",
-            "26",
-            "-maxrate",
-            f"{max_video_kbps}k",
-            "-bufsize",
-            f"{bufsize_kbps}k",
-            "-profile:v",
-            "high",
-            "-pix_fmt",
-            "yuv420p",
-            "-r",
-            str(fps),
-        ]
     return [
         "-c:v",
         "libx264",
         "-preset",
         "veryfast",
         "-crf",
-        "24",
+        "23",
         "-maxrate",
         f"{max_video_kbps}k",
         "-bufsize",
@@ -228,6 +169,8 @@ def _encoder_args(encoder: str, fps: int, max_video_kbps: int) -> list[str]:
         "high",
         "-pix_fmt",
         "yuv420p",
+        "-threads",
+        "0",
         "-r",
         str(fps),
     ]
@@ -365,60 +308,46 @@ def render_transformative_clip(
     audio_input_idx = len(valid_broll) + 1
     input_args.extend(["-i", str(audio_resolved)])
 
-    primary_encoder = (
-        "h264_nvenc" if (config.prefer_nvenc and detect_nvenc_support()) else "libx264"
-    )
-    encoders_to_try = [primary_encoder]
-    if primary_encoder == "h264_nvenc":
-        encoders_to_try.append("libx264")
-
+    encoder_used = "libx264"
     tmp_out = output_resolved.with_suffix(".tmp.mp4")
-    encoder_used = primary_encoder
-    last_stderr = ""
 
     try:
-        for encoder in encoders_to_try:
-            cmd = [
-                ffmpeg_exe,
-                "-y",
-                *input_args,
-                "-filter_complex_script",
-                str(filter_script_path),
-                "-map",
-                "[vout]",
-                "-map",
-                f"{audio_input_idx}:a",
-                *_encoder_args(encoder, config.fps, max_video_kbps),
-                "-c:a",
-                "aac",
-                "-b:a",
-                f"{TARGET_AUDIO_BITRATE_KBPS}k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-movflags",
-                "+faststart",
-                "-t",
-                f"{clip_dur:.3f}",
-                str(tmp_out),
-            ]
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-            if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-                encoder_used = encoder
-                break
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            *input_args,
+            "-filter_complex_script",
+            str(filter_script_path),
+            "-map",
+            "[vout]",
+            "-map",
+            f"{audio_input_idx}:a",
+            *_encoder_args(encoder_used, config.fps, max_video_kbps),
+            "-c:a",
+            "aac",
+            "-b:a",
+            f"{TARGET_AUDIO_BITRATE_KBPS}k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            "-t",
+            f"{clip_dur:.3f}",
+            str(tmp_out),
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             last_stderr = (proc.stderr or "").strip()[-800:]
             if tmp_out.exists():
                 tmp_out.unlink(missing_ok=True)
-            if encoder == "h264_nvenc":
-                logger.warning("h264_nvenc failed; falling back to libx264 CPU encoder.")
-        else:
             raise RuntimeError(f"FFmpeg composite render failed: {last_stderr}")
     finally:
         filter_script_path.unlink(missing_ok=True)

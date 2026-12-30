@@ -96,6 +96,7 @@ class Settings(BaseModel):
     # AI & B-Roll Providers
     gemini_api_key: Optional[str] = Field(default=None)
     gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1, max_length=80)
+    groq_api_key: Optional[str] = Field(default=None)
     whisper_model: Optional[str] = Field(default=None, max_length=40)
     yt_cookies_path: Optional[Path] = Field(default=None)
     pixabay_api_key: Optional[str] = Field(default=None)
@@ -181,6 +182,7 @@ class Settings(BaseModel):
         return cls(
             gemini_api_key=_clean_env_str(os.getenv("GEMINI_API_KEY")),
             gemini_model=_clean_env_str(os.getenv("GEMINI_MODEL")) or "gemini-3.5-flash-lite",
+            groq_api_key=_clean_env_str(os.getenv("GROQ_API_KEY")),
             whisper_model=_clean_env_str(os.getenv("WHISPER_MODEL")),
             yt_cookies_path=cookies_path,
             pixabay_api_key=_clean_env_str(os.getenv("PIXABAY_API_KEY")),
@@ -259,8 +261,10 @@ class Settings(BaseModel):
         return providers
 
     def missing_pipeline_keys(self) -> list[str]:
-        """Return missing environment variable names required for GPU worker runs."""
+        """Return missing environment variable names required for CPU worker runs."""
         missing: list[str] = []
+        if not is_configured_value(self.groq_api_key):
+            missing.append("GROQ_API_KEY")
         if not is_configured_value(self.gemini_api_key):
             missing.append("GEMINI_API_KEY")
         if not is_configured_value(self.pixabay_api_key) and not is_configured_value(

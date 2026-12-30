@@ -83,6 +83,7 @@ def test_workflow_config_secret_parity() -> None:
     worker_only_vars = {
         "GEMINI_API_KEY",
         "GEMINI_MODEL",
+        "GROQ_API_KEY",
         "WHISPER_MODEL",
         "YT_COOKIES_PATH",
         "PIXABAY_API_KEY",

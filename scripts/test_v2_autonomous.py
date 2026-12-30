@@ -395,7 +395,7 @@ def test_metadata_notebooks_workflow_and_url_parser() -> None:
     meta = json.loads((PROJECT_ROOT / "kaggle_kernel" / "kernel-metadata.json").read_text(encoding="utf-8"))
     assert meta["id"] == "itsonetieal/notebookcea612d7e9"
     assert str(meta["is_private"]).lower() == "true"
-    assert str(meta["enable_gpu"]).lower() == "true"
+    assert str(meta["enable_gpu"]).lower() == "false"
     assert str(meta["enable_internet"]).lower() == "true"
     assert meta["dataset_sources"] == ["itsonetieal/clipforge-secrets", "itsonetieal/yt-cookies"]
 
@@ -921,6 +921,174 @@ def test_ytdlp_drm_false_positive_fallback() -> None:
     print("[PASS] (i) False-positive DRM fallback to cookie-less client & 5-client error summary verified.")
 
 
+def test_cpu_groq_whisper_and_permanent_skip() -> None:
+    import types
+    from core.ingest import PermanentSourceError
+    from core.renderer import _encoder_args, detect_nvenc_support
+    from core.transcribe import parse_groq_verbose_response, transcribe_audio
+
+    # 1. Verify CPU libx264 encoder args (no NVENC/CUDA flags)
+    assert detect_nvenc_support() is False
+    enc = _encoder_args("h264_nvenc", fps=30, max_video_kbps=3500)
+    assert enc[0:2] == ["-c:v", "libx264"]
+    assert "-preset" in enc and enc[enc.index("-preset") + 1] == "veryfast"
+    assert "-crf" in enc and enc[enc.index("-crf") + 1] == "23"
+    assert "-pix_fmt" in enc and enc[enc.index("-pix_fmt") + 1] == "yuv420p"
+    assert "-threads" in enc and enc[enc.index("-threads") + 1] == "0"
+    assert all(bad not in enc for bad in ("h264_nvenc", "-cq", "-rc", "cuda"))
+
+    # 2. Verify Groq chunked verbose_json mapping + cumulative timestamp offset
+    fake_chunk1 = types.SimpleNamespace(
+        language="hindi",
+        duration=1800.0,
+        text="Hello world",
+        segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": "Hello world"}],
+        words=[
+            {"word": "Hello", "start": 0.1, "end": 0.6},
+            {"word": "world", "start": 0.7, "end": 1.3},
+        ],
+    )
+    fake_chunk2 = types.SimpleNamespace(
+        language="hindi",
+        duration=120.0,
+        text="Second chunk",
+        segments=[{"id": 0, "start": 0.5, "end": 3.0, "text": "Second chunk"}],
+        words=[
+            {"word": "Second", "start": 0.5, "end": 1.2},
+            {"word": "chunk", "start": 1.4, "end": 2.4},
+        ],
+    )
+    segs1, words1, lang1, dur1 = parse_groq_verbose_response(fake_chunk1, offset_sec=0.0, next_segment_id=0)
+    segs2, words2, _lang2, _dur2 = parse_groq_verbose_response(fake_chunk2, offset_sec=dur1, next_segment_id=len(segs1))
+    assert lang1 == "hindi" and len(segs1) == 1 and len(segs2) == 1
+    assert segs2[0].id == 1
+    assert segs2[0].start == 1800.5 and segs2[0].end == 1803.0
+    assert words2[0].start == 1800.5 and words2[1].end == 1802.4
+    assert len(segs1[0].words) == 2 and len(segs2[0].words) == 2
+
+    # 2b. Mock transcribe_audio with 2 chunks verifying API call args + cache write
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        dummy_audio = tmp_path / "audio.wav"
+        dummy_audio.write_bytes(b"RIFF")
+        c1 = tmp_path / "chunk_000.mp3"
+        c2 = tmp_path / "chunk_001.mp3"
+        c1.write_bytes(b"ID31")
+        c2.write_bytes(b"ID32")
+        seen_kwargs: list[dict[str, Any]] = []
+        responses = [fake_chunk1, fake_chunk2]
+
+        class _FakeTranscriptions:
+            def create(self, **kw: Any) -> Any:
+                seen_kwargs.append(kw)
+                return responses[len(seen_kwargs) - 1]
+
+        fake_client = types.SimpleNamespace(
+            audio=types.SimpleNamespace(transcriptions=_FakeTranscriptions())
+        )
+        with (
+            patch("core.transcribe.extract_compressed_mp3_for_groq", return_value=c1),
+            patch("core.transcribe.split_audio_into_chunks", return_value=[c1, c2]),
+            patch("core.transcribe._probe_audio_duration_sec", side_effect=[1800.0, 120.0]),
+        ):
+            tx = transcribe_audio(
+                audio_path=dummy_audio,
+                cache_path=tmp_path / "transcript.json",
+                groq_client=fake_client,
+                model_size="medium",  # Old local model name should safely fall back to Groq turbo
+            )
+        assert tx.model_used == "whisper-large-v3-turbo"
+        assert tx.device_used == "groq_api"
+        assert tx.duration_sec == 1920.0
+        assert len(tx.segments) == 2 and len(tx.words) == 4
+        assert tx.words[2].start == 1800.5
+        assert seen_kwargs[0]["response_format"] == "verbose_json"
+        assert seen_kwargs[0]["timestamp_granularities"] == ["word", "segment"]
+        assert (tmp_path / "transcript.json").is_file()
+
+    # 3. Verify PermanentSourceError marks source FAILED, alerts Telegram, skips to next FIFO video, and clears lock
+    bridge = _FakeAutonomousBridge()
+    v1, _, _ = bridge.enqueue_source_video("https://youtube.com/watch?v=drmdead1111")
+    v2, _, _ = bridge.enqueue_source_video("https://youtube.com/watch?v=goodvid2222")
+    alerts: list[tuple[str, str]] = []
+    settings = get_settings(reload=True).model_copy(
+        update={
+            "supabase_url": "https://example.supabase.co",
+            "supabase_service_key": "fake-service-key-for-unit-test",
+            "gemini_api_key": "fake-gemini-key-for-unit-test",
+            "groq_api_key": "fake-groq-key-for-unit-test",
+        }
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        dummy_video = tmp_path / "source.mp4"
+        dummy_audio = tmp_path / "audio.wav"
+        dummy_video.write_bytes(b"mp4")
+        dummy_audio.write_bytes(b"wav")
+        fake_tx = TranscriptResult(
+            language="hi",
+            duration_sec=300.0,
+            segments=[TranscriptSegment(id=0, start=0.0, end=5.0, text="Test", words=[WordTimestamp(word="Test", start=0.0, end=0.5)])],
+        )
+        new_clip = _make_clip("good_clip_01", 10.0, 52.0, score=93)
+
+        def fake_ingest(source: Any, work_root: Path, cookies_path: Any = None) -> IngestResult:
+            if "drmdead1111" in str(source):
+                raise PermanentSourceError("ERROR: [youtube] drmdead1111: This video is DRM protected")
+            return IngestResult(
+                job_id="job_good",
+                job_dir=tmp_path,
+                source_url=str(source),
+                title="Good Video",
+                video_path=dummy_video,
+                audio_path=dummy_audio,
+                duration_sec=300.0,
+                width=1280,
+                height=720,
+                fps=30.0,
+            )
+
+        def fake_render(**kwargs: Any) -> tuple[list[RenderedClip], Path]:
+            rc = RenderedClip(
+                clip_id=new_clip.clip_id,
+                output_path=dummy_video,
+                duration_sec=42.0,
+                file_size_bytes=2_000_000,
+                encoder_used="libx264",
+                plan=new_clip,
+            )
+            rep = tmp_path / "render_report.json"
+            rep.write_text("{}", encoding="utf-8")
+            return [rc], rep
+
+        with (
+            patch("run_pipeline.SupabaseBridge", return_value=bridge),
+            patch("run_pipeline.ingest_source", side_effect=fake_ingest),
+            patch("run_pipeline.transcribe_audio", return_value=fake_tx),
+            patch("run_pipeline.direct_clips_with_exhaustion", return_value=([new_clip], False)),
+            patch("run_pipeline.render_job_clips", side_effect=fake_render),
+            patch("run_pipeline.send_alert", side_effect=lambda t, m, **kw: alerts.append((t, m))),
+        ):
+            code = _run_auto_source_pipeline(
+                console=_make_console(),
+                settings=settings,
+                max_clips=6,
+                interval_hours=2,
+                cookies_path=None,
+                stop_after="publish",
+            )
+
+    assert code == 0
+    assert bridge.sources[v1.id].status == "FAILED"
+    assert "DRM protected" in (bridge.sources[v1.id].last_error or "")
+    assert bridge.sources[v2.id].status == "ACTIVE"
+    assert bridge.sources[v2.id].total_clips_generated == 1
+    assert bridge.lock_cleared_count == 1
+    assert any("Skipped" in title for title, _ in alerts)
+    print("[PASS] (j) CPU libx264 flags, Groq chunked offset mapping, and permanent error auto-skip + lock cleanup verified.")
+
+
 def main() -> int:
     print("=" * 72)
     print("ClipForge-OS v2 Autonomous Factory Verification Suite")
@@ -934,6 +1102,7 @@ def main() -> int:
     test_meta_endpoints_token_normalization_and_skipped_promotion()
     test_head_of_line_unblocking_and_ist_window_cap()
     test_ytdlp_drm_false_positive_fallback()
+    test_cpu_groq_whisper_and_permanent_skip()
     print("=" * 72)
     print("All v2 autonomous factory tests PASSED.")
     return 0

@@ -168,8 +168,8 @@ class TransformConfig(BaseModel):
     watermark_text: str = Field(default="", max_length=60)
     caption_style: CaptionStyle = Field(default_factory=CaptionStyle)
     prefer_nvenc: bool = Field(
-        default=True,
-        description="Use h264_nvenc on GPU nodes and fall back to libx264 on CPU.",
+        default=False,
+        description="Deprecated GPU flag kept for manifest compatibility (renderer uses CPU libx264).",
     )
 
 

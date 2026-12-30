@@ -400,6 +400,26 @@ _RETRYABLE_CLIENT_MARKERS = (
 )
 
 
+_PERMANENT_ERROR_MARKERS = (
+    "drm protected",
+    "video unavailable",
+    "private video",
+    "sign in to confirm",
+    "this video has been removed",
+    "account associated with this video has been terminated",
+)
+
+
+class PermanentSourceError(RuntimeError):
+    """Raised when all fallback clients fail due to a permanent YouTube source error."""
+
+
+def is_permanent_source_error(exc: Exception) -> bool:
+    """Return True when an error indicates an unrecoverable video restriction."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _PERMANENT_ERROR_MARKERS)
+
+
 def _is_bot_check_error(exc: Exception) -> bool:
     """Return True when yt-dlp fails due to YouTube bot-check / sign-in gating."""
     msg = str(exc).lower()
@@ -536,8 +556,11 @@ def _download_url_with_ytdlp(
 
     if info is None:
         attempts_summary = "\n".join(f"  - {line}" for line in attempt_errors)
+        combined_text = f"{last_error}\n{attempts_summary}".lower()
+        is_permanent = any(marker in combined_text for marker in _PERMANENT_ERROR_MARKERS)
         if last_error is not None and _is_bot_check_error(last_error):
-            raise RuntimeError(
+            err_cls = PermanentSourceError if is_permanent else RuntimeError
+            raise err_cls(
                 f"YouTube blocked datacenter IP after all fallback clients "
                 f"({len(attempt_errors)} attempt(s)):\n"
                 f"{attempts_summary}\n"
@@ -548,6 +571,11 @@ def _download_url_with_ytdlp(
                 "(or legacy '/kaggle/input/yt-cookies/cookies.txt') or set COOKIES_PATH in Cell 1.\n"
                 "  2. Download the video locally, upload it to a Kaggle dataset, "
                 "and set LOCAL_VIDEO_PATH instead of VIDEO_URL."
+            ) from last_error
+        if is_permanent and attempt_errors:
+            raise PermanentSourceError(
+                f"Permanent YouTube source error after all fallback clients "
+                f"({len(attempt_errors)} attempt(s)):\n{attempts_summary}"
             ) from last_error
         if last_error is not None and attempt_errors and _is_retryable_ytdlp_error(last_error):
             raise RuntimeError(
