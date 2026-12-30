@@ -254,6 +254,7 @@ def _run_live_pipeline(
         model_name=settings.gemini_model,
         channel_name=ingested.channel_name,
         output_path=manifest_path,
+        audio_path=ingested.audio_path,
     )
     console.print(f"  Saved manifest: {manifest_path}")
     _print_manifest_table(
@@ -465,6 +466,7 @@ def _run_auto_source_pipeline(
                 excluded_ranges=active_source.used_ranges,
                 api_key=settings.gemini_api_key,
                 model_name=settings.gemini_model,
+                audio_path=ingested.audio_path,
             )
 
             if not selected_clips:

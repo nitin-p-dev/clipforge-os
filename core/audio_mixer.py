@@ -119,6 +119,44 @@ def _db_to_linear(db_value: float) -> float:
     return max(0.001, min(1.0, 10.0 ** (db_value / 20.0)))
 
 
+def _compute_bgm_fade_durations(dur: float) -> tuple[float, float]:
+    """Return smooth comedy/dialogue-friendly (fade_in_sec, fade_out_sec)."""
+    fade_in_dur = round(min(0.30, max(0.05, dur * 0.10)), 2)
+    if dur >= 2.0:
+        fade_out_dur = round(min(1.00, max(0.80, dur * 0.15)), 2)
+    else:
+        fade_out_dur = round(max(0.05, dur * 0.25), 2)
+    return fade_in_dur, fade_out_dur
+
+
+def _compute_effective_bgm_volume_db(mood: BGMMood, configured_base_db: float) -> float:
+    """Keep non-vocal BGM subtle for comedy/podcast dialogue (~-24 to -28 dB ducked)."""
+    if mood.lower() in _NO_SYNTHETIC_DEFAULT_MOODS:
+        return min(float(configured_base_db), -18.0)
+    return min(float(configured_base_db), -16.0)
+
+
+def _resolve_opening_sfx_hook(
+    sfx_cues: list[SFXCue],
+    sfx_dir: Path,
+) -> Optional[tuple[SFXCue, Path]]:
+    """Optionally attach a subtle 0.0s opening SFX hook if absent from cues and file exists."""
+    if any(0.0 <= c.timestamp_offset <= 0.30 for c in sfx_cues):
+        return None
+    for candidate_type in ("pop", "whoosh"):
+        sfx_file = resolve_sfx_path(candidate_type, sfx_dir)  # type: ignore[arg-type]
+        if sfx_file is not None:
+            return (
+                SFXCue(
+                    timestamp_offset=0.0,
+                    sfx_type=candidate_type,  # type: ignore[arg-type]
+                    volume_db=-16.0,
+                ),
+                sfx_file,
+            )
+    return None
+
+
 def mix_clip_audio(
     voice_wav_path: Path,
     clip_duration_sec: float,
@@ -166,6 +204,10 @@ def mix_clip_audio(
         )
 
     resolved_sfx: list[tuple[SFXCue, Path]] = []
+    opening_hook = _resolve_opening_sfx_hook(sfx_cues, sfx_dir)
+    if opening_hook is not None:
+        resolved_sfx.append(opening_hook)
+
     for cue in sfx_cues:
         if cue.timestamp_offset < 0.0 or cue.timestamp_offset >= dur:
             continue
@@ -206,6 +248,7 @@ def mix_clip_audio(
     voice_chain = (
         f"[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
         f"highpass=f=80,"
+        f"equalizer=f=3000:t=q:w=1.2:g=1.5,"
         f"acompressor=threshold=-18dB:ratio=3:attack=10:release=120:makeup=2,"
         f"apad=whole_dur={dur:.3f},atrim=0:{dur:.3f},asetpts=PTS-STARTPTS"
     )
@@ -215,24 +258,26 @@ def mix_clip_audio(
         filters.append(f"{voice_chain},asplit=2[voice_main][voice_sc]")
         mix_labels.append("[voice_main]")
 
-        fade_in_dur = min(0.6, max(0.2, dur * 0.12))
-        fade_out_dur = min(0.6, max(0.2, dur * 0.12))
+        fade_in_dur, fade_out_dur = _compute_bgm_fade_durations(dur)
         fade_out_start = max(0.0, dur - fade_out_dur)
-        thresh_lin = _db_to_linear(config.bgm_ducking_threshold_db)
-        ratio = max(1.5, min(20.0, float(config.bgm_ducking_ratio)))
-        # Subtle punchy balance: pauses ~-16 dB, sidechain ducked smoothly to ~-24 dB during speech
+        effective_bgm_db = _compute_effective_bgm_volume_db(
+            bgm_mood, config.bgm_base_volume_db
+        )
+        thresh_lin = _db_to_linear(min(config.bgm_ducking_threshold_db, -28.0))
+        ratio = max(7.0, min(20.0, float(config.bgm_ducking_ratio)))
+        # Subtle comedy/dialogue balance: ~-18 dB pauses, ducked to ~-24 to -28 dB under speech
         filters.append(
             f"[{bgm_input_idx}:a]aresample=48000,"
             f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
-            f"volume={config.bgm_base_volume_db:.1f}dB,"
+            f"volume={effective_bgm_db:.1f}dB,"
             f"afade=t=in:st=0:d={fade_in_dur:.2f},"
             f"afade=t=out:st={fade_out_start:.3f}:d={fade_out_dur:.2f}[bgm_pre]"
         )
         filters.append(
             f"[bgm_pre][voice_sc]sidechaincompress="
             f"threshold={thresh_lin:.5f}:ratio={ratio:.2f}:"
-            f"attack=15:release=320:level_sc=1.8:makeup=1[bgm_ducked]"
+            f"attack=15:release=320:level_sc=2.0:makeup=1[bgm_ducked]"
         )
         mix_labels.append("[bgm_ducked]")
     else:

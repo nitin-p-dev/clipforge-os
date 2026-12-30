@@ -5,13 +5,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
+import numpy as np
 from pydantic import BaseModel, Field, ValidationError
 
 from core.config import is_configured_value
+from core.ingest import find_ffmpeg_binary
 from core.models import (
     MAX_CLIP_DURATION_SEC,
     MAX_HOOK_WORDS,
@@ -28,7 +33,9 @@ from core.models import (
 )
 from core.transcribe import TranscriptResult, TranscriptSegment, WordTimestamp
 
-DIRECTOR_MIN_CLIP_SEC = 30.0
+DIRECTOR_MIN_CLIP_SEC = 28.0
+DIRECTOR_TARGET_MAX_CLIP_SEC = 75.0
+DIRECTOR_HARD_MAX_CLIP_SEC = 90.0
 DEFAULT_CHUNK_DURATION_SEC = 1200.0  # ~20 minutes
 DEFAULT_CHUNK_OVERLAP_SEC = 120.0  # 2-minute overlap avoids splitting viral moments
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -39,11 +46,13 @@ GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-flash-latest",
 )
 
-# v2 Silence-Gap & Punchline-Safe Pacing Constants
+# v2 Silence-Gap, Laugh-Peak & Reaction-Tail Constants
 START_SILENCE_GAP_SEC = 0.30
 END_SILENCE_GAP_SEC = 0.35
-START_PRE_ROLL_SEC = 0.12
-END_TAIL_BUFFER_SEC = 0.25
+START_PRE_ROLL_SEC = 0.20
+END_TAIL_MIN_SEC = 1.2
+END_TAIL_MAX_SEC = 2.5
+END_TAIL_BUFFER_SEC = END_TAIL_MIN_SEC  # Exported alias for snapping helpers/tests
 END_GRACE_BEYOND_TARGET_SEC = 6.0
 
 HOOK_SAFE_ZONE_SEC = 3.0
@@ -51,6 +60,30 @@ PUNCHLINE_SAFE_ZONE_SEC = 6.0
 MAX_BROLL_CUTS_PER_CLIP = 3
 MIN_BROLL_DURATION_SEC = 2.0
 MAX_BROLL_DURATION_SEC = 3.0
+
+_ENERGY_SAMPLE_RATE = 8000
+_ENERGY_FRAME_SEC = 0.10
+_TRAILING_CONNECTORS: tuple[str, ...] = (
+    "aur phir",
+    "toh phir",
+    "and then",
+    "kyunki",
+    "kyuki",
+    "matlab",
+    "lekin",
+    "magar",
+    "yaani",
+    "yani",
+    "isliye",
+    "because",
+    "phir",
+    "aur",
+    "toh",
+    "then",
+    "but",
+    "and",
+    "so",
+)
 
 _LEGACY_MOOD_MAP: dict[str, ClipMood] = {
     "comedy": "comedy",
@@ -67,21 +100,35 @@ _SENTENCE_END_CHARS = (".", "?", "!", "\u0964")  # Includes Devanagari danda
 
 
 class TranscriptChunk(BaseModel):
-    """Overlapping slice of a long transcript preserving absolute source timestamps."""
+    """Overlapping slice of a long transcript preserving segment IDs and absolute timestamps."""
 
     index: int = Field(..., ge=0)
     start_sec: float = Field(..., ge=0.0)
     end_sec: float = Field(..., gt=0.0)
     segments: list[TranscriptSegment] = Field(default_factory=list)
+    segment_labels: list[str] = Field(default_factory=list)
+    laugh_peak_labels: set[str] = Field(default_factory=set)
+
+    def resolved_labels(self) -> list[str]:
+        if len(self.segment_labels) == len(self.segments):
+            return self.segment_labels
+        return [f"S{i:03d}" for i in range(1, len(self.segments) + 1)]
+
+    def segment_lookup(self) -> dict[str, TranscriptSegment]:
+        return dict(zip(self.resolved_labels(), self.segments))
+
+    def segment_order(self) -> dict[str, int]:
+        return {lbl: idx for idx, lbl in enumerate(self.resolved_labels())}
 
     def render_prompt_text(self) -> str:
-        """Render timestamped transcript lines with exact seconds for Gemini."""
+        """Render numbered transcript segments with optional [LAUGH_PEAK] markers."""
         lines: list[str] = []
-        for seg in self.segments:
+        for label, seg in zip(self.resolved_labels(), self.segments):
             text = " ".join(seg.text.split())
             if not text:
                 continue
-            lines.append(f"[{seg.start:.2f}s - {seg.end:.2f}s] {text}")
+            laugh_tag = " [LAUGH_PEAK]" if label in self.laugh_peak_labels else ""
+            lines.append(f"[{label} | {seg.start:.2f}s-{seg.end:.2f}s] {text}{laugh_tag}")
         return "\n".join(lines)
 
 
@@ -120,8 +167,22 @@ class _GeminiSFXCue(BaseModel):
 
 
 class _GeminiClipCandidate(BaseModel):
-    start_sec: float = Field(..., description="Absolute start timestamp in seconds.")
-    end_sec: float = Field(..., description="Absolute end timestamp in seconds.")
+    start_segment_id: str = Field(
+        ...,
+        description="Exact starting segment ID from the transcript (e.g., 'S001').",
+    )
+    end_segment_id: str = Field(
+        ...,
+        description="Exact ending segment ID where the punchline/conclusion finishes (e.g., 'S014').",
+    )
+    hook_summary: str = Field(
+        ...,
+        description="1-line summary of the self-contained opening hook and why viewers stay.",
+    )
+    payoff_check: str = Field(
+        ...,
+        description="1-line confirmation that this clip has a complete setup -> punchline/conclusion arc.",
+    )
     virality_score: int = Field(..., description="Predicted virality score from 1 to 100.")
     hook_title: str = Field(..., description="Punchy top-banner hook headline, MAX 8 WORDS.")
     caption_text: str = Field(..., description="Engaging short-form social post caption.")
@@ -162,40 +223,196 @@ class _GeminiDirectorResponse(BaseModel):
     clips: list[_GeminiClipCandidate] = Field(default_factory=list)
 
 
-_DIRECTOR_SYSTEM_PROMPT = """You are ClipForge-OS v2 Viral Director, an elite short-form editor specializing in Hindi, Hinglish, and English comedy, stand-up, roasting, and high-retention podcast clips (Instagram Reels, YouTube Shorts, Facebook Reels).
+_DIRECTOR_SYSTEM_PROMPT = """You are ClipForge-OS v2 Viral Director, an elite short-form editor specializing in Hindi, Hinglish, and English stand-up comedy, storytelling, roasting, and high-retention podcast clips (Instagram Reels, YouTube Shorts, Facebook Reels).
 
-Analyze the timestamped transcript excerpt and select ONLY complete, laugh-out-loud or deeply engaging self-contained moments.
+Analyze the numbered transcript excerpt (each line is formatted as `[S001 | 12.40s-15.80s] spoken text` with optional `[LAUGH_PEAK]` markers) and select ONLY complete, laugh-out-loud or deeply engaging self-contained moments.
 
 STRICT NARRATIVE & EDITING RULES:
-1. COMPLETE NARRATIVE ARC (NON-NEGOTIABLE):
-   - Every clip MUST deliver a complete arc: Hook -> Setup -> Punchline / Full Answer -> Natural Reaction/Pause.
-   - NEVER start mid-thought, mid-sentence, or mid-answer.
-   - NEVER end before the punchline, comeback, roast, or full answer lands completely.
-   - Prioritize sharp comedic timing, witty comebacks, roasting, relatable Indian/global stories, and high-retention tension over filler chatter or slow intros.
-2. DURATION: Strictly between 30 and 115 seconds (NEVER over 120 seconds).
-   - Use exact absolute timestamps in seconds from the provided transcript lines.
-3. HOOK TITLE (`hook_title`): Punchy, curiosity-driving headline for the top banner. MAXIMUM 8 WORDS.
-4. MOOD (`mood` & `bgm_mood`): Choose EXACTLY ONE from:
+1. SEGMENT-ID SELECTION (NON-NEGOTIABLE):
+   - Always pick exact segment IDs from the provided lines: `start_segment_id` and `end_segment_id` (e.g., `"S012"` to `"S026"`).
+   - Provide a 1-line `hook_summary` and a 1-line `payoff_check` confirming the clip delivers a complete Setup -> Punchline / Full Answer arc.
+   - Use `[LAUGH_PEAK]` markers as strong evidence of where crowd laughter / punchlines actually landed. Prefer ending on a segment carrying `[LAUGH_PEAK]` or the true closing sentence of the story/joke!
+2. COMPLETE STAND-UP & STORYTELLING ARC:
+   - Every clip MUST be understandable to a cold viewer with zero prior context: Hook -> Setup -> Punchline / Conclusion -> Reaction.
+   - FORBIDDEN STARTS: Never start mid-thought, mid-sentence, or on orphan pronouns/callbacks without context (e.g., "wo", "usne", "woh banda", "he", "they", "it", "that guy") that depend on earlier unseen jokes.
+   - FORBIDDEN ENDS: Never end mid-thought, split a setup from its punchline, or stop on trailing connectors ("aur phir", "toh", "kyunki", "matlab", "lekin", "phir", "and then", "because", "so", "but").
+   - Prioritize sharp comedic timing, witty comebacks, roasting, relatable Indian/global stories, and high-retention payoffs over filler chatter or slow intros.
+3. FLEXIBLE DURATION:
+   - Target `28` to `75` seconds for tight viral pacing (hard max `90` seconds when needed to keep a full joke/story intact; never shorter than 28s or longer than 90s).
+4. HOOK TITLE (`hook_title`): Punchy, curiosity-driving headline for the top banner. MAXIMUM 8 WORDS.
+5. MOOD (`mood` & `bgm_mood`): Choose EXACTLY ONE from:
    - "comedy" (stand-up, jokes, roasting, witty banter, funny stories)
    - "energetic" (high-energy motivation, hype moments, rapid insights)
    - "dramatic" (intense revelations, suspense, emotional stories, hot takes)
    - "podcast" (thoughtful conversation, calm Q&A, storytelling)
-5. PUNCHLINE-SAFE, LITERAL B-ROLL (`broll_cuts`):
+6. PUNCHLINE-SAFE, LITERAL B-ROLL (`broll_cuts`):
    - MAX 2 to 3 short cutaways per clip (2.0s to 3.0s each). Fewer literal cuts beat distracting filler!
    - Place B-roll ONLY during setup/explanation when a concrete visual noun or action is literally mentioned.
    - FORBIDDEN ZONES: NEVER place B-roll in the first 3.0 seconds (hook) OR the final 6.0 seconds (punchline/reaction). The speaker's facial expressions MUST stay visible!
    - `search_query` MUST be 2-3 concrete literal ENGLISH visual keywords for Pixabay (e.g., "traffic jam cars", "counting cash", "person typing laptop", "coffee cup pouring"), EVEN IF the spoken transcript is Hindi or Hinglish! Avoid abstract words like "success", "mindset", "funny", "viral", "life", "attitude".
-6. SOUND EFFECTS (`sfx_cues`):
+7. SOUND EFFECTS (`sfx_cues`):
    - Strategic, light, non-spammy (roughly 1 cue every 8-14 seconds; never drown a punchline!).
    - `whoosh` on B-roll transitions, `pop` on key numbers/facts, `riser`/`boom` on big reveals, `glitch` on sharp pattern interrupts.
-7. METADATA: Honest `virality_score` (1-100), engaging `caption_text`, and 3-6 relevant `hashtags` (leading `#`).
-8. Output STRICT JSON matching the requested schema only."""
+8. METADATA: Honest `virality_score` (1-100), engaging `caption_text`, and 3-6 relevant `hashtags` (leading `#`).
+9. Output STRICT JSON matching the requested schema only."""
+
+
+def analyze_audio_energy_curve(
+    audio_path: Optional[Path],
+    frame_sec: float = _ENERGY_FRAME_SEC,
+) -> Optional[tuple[np.ndarray, float]]:
+    """Compute low-memory 0.1s RMS energy curve across speech/crowd audio via FFmpeg."""
+    if audio_path is None:
+        return None
+    resolved = Path(audio_path).resolve()
+    if not resolved.is_file() or not shutil.which("ffmpeg"):
+        return None
+
+    try:
+        ffmpeg_exe = find_ffmpeg_binary()
+        samples_per_frame = max(160, int(round(_ENERGY_SAMPLE_RATE * frame_sec)))
+        bytes_per_frame = samples_per_frame * 2  # mono s16le
+        batch_bytes = bytes_per_frame * 200  # ~20s per read chunk
+
+        proc = subprocess.Popen(
+            [
+                ffmpeg_exe,
+                "-v",
+                "error",
+                "-i",
+                str(resolved),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(_ENERGY_SAMPLE_RATE),
+                "-f",
+                "s16le",
+                "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        rms_values: list[float] = []
+        remainder = b""
+        assert proc.stdout is not None
+        try:
+            while True:
+                chunk = proc.stdout.read(batch_bytes)
+                if not chunk:
+                    break
+                buf = remainder + chunk
+                usable = (len(buf) // bytes_per_frame) * bytes_per_frame
+                if usable > 0:
+                    pcm = np.frombuffer(buf[:usable], dtype="<i2").astype(np.float32) / 32768.0
+                    frames = pcm.reshape(-1, samples_per_frame)
+                    frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
+                    rms_values.extend(frame_rms.tolist())
+                remainder = buf[usable:]
+            if len(remainder) >= 2:
+                tail_len = (len(remainder) // 2) * 2
+                pcm_tail = (
+                    np.frombuffer(remainder[:tail_len], dtype="<i2").astype(np.float32) / 32768.0
+                )
+                rms_values.append(float(np.sqrt(np.mean(pcm_tail * pcm_tail))))
+        finally:
+            proc.stdout.close()
+            proc.wait(timeout=30)
+
+        if proc.returncode != 0 or not rms_values:
+            return None
+        return np.asarray(rms_values, dtype=np.float32), float(frame_sec)
+    except Exception as exc:
+        print(f"[DIRECTOR][WARN] Audio RMS analysis skipped ({exc}); continuing without laugh peaks.")
+        return None
+
+
+def _compute_baseline_speech_rms(
+    segments: list[TranscriptSegment],
+    energy_curve: tuple[np.ndarray, float],
+) -> float:
+    rms, frame_sec = energy_curve
+    if rms.size == 0 or frame_sec <= 0:
+        return 0.0
+    seg_means: list[float] = []
+    for seg in segments:
+        i0 = max(0, int(seg.start / frame_sec))
+        i1 = min(rms.size, max(i0 + 1, int(np.ceil(seg.end / frame_sec))))
+        if i1 > i0:
+            val = float(np.mean(rms[i0:i1]))
+            if val > 1e-4:
+                seg_means.append(val)
+    if seg_means:
+        return float(np.median(seg_means))
+    nonzero = rms[rms > 1e-4]
+    return float(np.median(nonzero)) if nonzero.size else 0.0
+
+
+def detect_laugh_peaks(
+    segments: list[TranscriptSegment],
+    energy_curve: Optional[tuple[np.ndarray, float]],
+    segment_labels: Optional[list[str]] = None,
+) -> set[str]:
+    """Flag transcript segments followed by likely crowd-laughter / energy spikes."""
+    if not segments or energy_curve is None:
+        return set()
+    rms, frame_sec = energy_curve
+    if rms.size == 0 or frame_sec <= 0:
+        return set()
+
+    labels = (
+        segment_labels
+        if segment_labels is not None and len(segment_labels) == len(segments)
+        else [f"S{i:03d}" for i in range(1, len(segments) + 1)]
+    )
+    baseline_rms = _compute_baseline_speech_rms(segments, energy_curve)
+    if baseline_rms < 1e-4:
+        return set()
+    noise_floor = float(np.percentile(rms, 20))
+    total_dur = rms.size * frame_sec
+
+    peaks: set[str] = set()
+    for idx, seg in enumerate(segments):
+        next_start = segments[idx + 1].start if idx + 1 < len(segments) else total_dur
+        gap = max(0.0, next_start - seg.end)
+
+        # Look immediately after the segment ends (up to 2.5s)
+        win_start = max(0.0, seg.end)
+        win_end = min(total_dur, max(seg.end + 0.6, min(seg.end + 2.5, next_start + 0.3)))
+        i0 = max(0, int(win_start / frame_sec))
+        i1 = min(rms.size, max(i0 + 1, int(np.ceil(win_end / frame_sec))))
+        if i1 <= i0:
+            continue
+
+        post_slice = rms[i0:i1]
+        post_peak = float(np.max(post_slice))
+        # High energy spike above comic's normal baseline speech level
+        if post_peak >= max(baseline_rms * 1.28, noise_floor * 2.6):
+            peaks.add(labels[idx])
+            continue
+
+        # Sustained audience laughter during a real post-punchline pause (>=0.50s)
+        if gap >= 0.50:
+            p0 = max(0, int(seg.end / frame_sec))
+            p1 = min(rms.size, max(p0 + 1, int(next_start / frame_sec)))
+            if p1 - p0 >= 3:
+                pause_slice = rms[p0:p1]
+                pause_mean = float(np.mean(pause_slice))
+                pause_peak = float(np.max(pause_slice))
+                if (
+                    pause_mean >= max(baseline_rms * 0.52, noise_floor * 2.2)
+                    and pause_peak >= baseline_rms * 0.78
+                ):
+                    peaks.add(labels[idx])
+
+    return peaks
 
 
 def chunk_transcript(
     transcript: TranscriptResult,
     chunk_duration_sec: float = DEFAULT_CHUNK_DURATION_SEC,
     overlap_sec: float = DEFAULT_CHUNK_OVERLAP_SEC,
+    laugh_peak_labels: Optional[set[str]] = None,
 ) -> list[TranscriptChunk]:
     """Split long transcripts (up to 3+ hours) into overlapping ~20-minute windows."""
     if chunk_duration_sec <= 0:
@@ -207,6 +424,9 @@ def chunk_transcript(
     if not transcript.segments:
         return []
 
+    global_labels = [f"S{i:03d}" for i in range(1, len(transcript.segments) + 1)]
+    active_peaks = laugh_peak_labels or set()
+
     if total_duration <= chunk_duration_sec:
         return [
             TranscriptChunk(
@@ -214,6 +434,8 @@ def chunk_transcript(
                 start_sec=0.0,
                 end_sec=round(total_duration, 3),
                 segments=list(transcript.segments),
+                segment_labels=global_labels,
+                laugh_peak_labels={lbl for lbl in global_labels if lbl in active_peaks},
             )
         ]
 
@@ -224,11 +446,12 @@ def chunk_transcript(
 
     while window_start < total_duration:
         window_end = min(total_duration, window_start + chunk_duration_sec)
-        seg_slice = [
-            seg
-            for seg in transcript.segments
-            if seg.end > window_start and seg.start < window_end
-        ]
+        seg_slice: list[TranscriptSegment] = []
+        lbl_slice: list[str] = []
+        for seg, lbl in zip(transcript.segments, global_labels):
+            if seg.end > window_start and seg.start < window_end:
+                seg_slice.append(seg)
+                lbl_slice.append(lbl)
         if seg_slice:
             chunks.append(
                 TranscriptChunk(
@@ -236,6 +459,8 @@ def chunk_transcript(
                     start_sec=round(window_start, 3),
                     end_sec=round(window_end, 3),
                     segments=seg_slice,
+                    segment_labels=lbl_slice,
+                    laugh_peak_labels={lbl for lbl in lbl_slice if lbl in active_peaks},
                 )
             )
             idx += 1
@@ -269,13 +494,32 @@ def _is_sentence_end(ordered: list[WordTimestamp], idx: int) -> bool:
     return _ends_sentence(curr_word.word) or gap >= END_SILENCE_GAP_SEC
 
 
+def _ends_on_trailing_connector(text: str) -> bool:
+    """Detect clips ending mid-thought on Hindi/Hinglish/English trailing connectors."""
+    cleaned = re.sub(r"[\s,;:.\-–—…\"'”’)\]\}!?।]+$", "", text.lower()).strip()
+    if not cleaned:
+        return False
+    for phrase in _TRAILING_CONNECTORS:
+        if re.search(rf"(?:^|\s){re.escape(phrase)}$", cleaned):
+            return True
+    return False
+
+
+def _normalize_segment_id(raw_id: Any) -> str:
+    text = str(raw_id or "").strip().strip("[]").upper()
+    m = re.match(r"^S(\d+)$", text)
+    if m:
+        return f"S{int(m.group(1)):03d}"
+    return text
+
+
 def _apply_start_preroll(ordered: list[WordTimestamp], start_idx: int) -> float:
-    """Apply -0.12s breathing pre-roll without clipping the previous word."""
+    """Apply 0.20s breathing pre-roll without intruding on the previous sentence's word."""
     raw = ordered[start_idx].start - START_PRE_ROLL_SEC
     if start_idx > 0:
         prev_end = ordered[start_idx - 1].end
-        if raw < prev_end + 0.01:
-            return round(max(0.0, min(ordered[start_idx].start, prev_end + 0.01)), 3)
+        if raw < prev_end + 0.02:
+            return round(max(0.0, min(ordered[start_idx].start, prev_end + 0.02)), 3)
     return round(max(0.0, raw), 3)
 
 
@@ -283,14 +527,145 @@ def _apply_end_tail(
     ordered: list[WordTimestamp],
     end_idx: int,
     upper_bound: float,
+    energy_curve: Optional[tuple[np.ndarray, float]] = None,
+    baseline_rms: float = 0.0,
 ) -> float:
-    """Apply +0.25s tail buffer so punchlines/answers never clip abruptly."""
-    raw = min(upper_bound, ordered[end_idx].end + END_TAIL_BUFFER_SEC)
+    """Apply dynamic 1.2s-2.5s reaction tail, extending through laugh peaks or clamping before next word."""
+    word_end = ordered[end_idx].end
+    min_tail_end = min(upper_bound, word_end + END_TAIL_MIN_SEC)
+    max_tail_end = min(upper_bound, word_end + END_TAIL_MAX_SEC)
+
+    next_word_ceiling = upper_bound
     if end_idx + 1 < len(ordered):
         next_start = ordered[end_idx + 1].start
-        if next_start > ordered[end_idx].end and raw > next_start - 0.02:
-            raw = max(ordered[end_idx].end, next_start - 0.02)
-    return round(min(upper_bound, raw), 3)
+        if next_start > word_end:
+            next_word_ceiling = max(word_end, next_start - 0.04)
+
+    tail_ceiling = min(max_tail_end, next_word_ceiling)
+    if tail_ceiling <= min_tail_end or energy_curve is None:
+        return round(min(upper_bound, min(min_tail_end, next_word_ceiling)), 3)
+
+    # Dynamic laugh-reaction tail extension: hold while crowd laugh/energy stays active up to 2.5s
+    rms, frame_sec = energy_curve
+    if rms.size == 0 or frame_sec <= 0 or baseline_rms < 1e-4:
+        return round(min(upper_bound, min_tail_end), 3)
+
+    scan_i0 = max(0, int((word_end + 0.05) / frame_sec))
+    scan_i1 = min(rms.size, max(scan_i0 + 1, int(np.ceil(tail_ceiling / frame_sec))))
+    if scan_i1 <= scan_i0:
+        return round(min(upper_bound, min_tail_end), 3)
+
+    peak_rms = float(np.max(rms[scan_i0:scan_i1]))
+    if peak_rms < baseline_rms * 0.50:
+        return round(min(upper_bound, min_tail_end), 3)
+
+    dip_threshold = max(baseline_rms * 0.35, min(peak_rms * 0.50, baseline_rms * 0.65))
+    start_check_idx = max(scan_i0, int(min_tail_end / frame_sec))
+    low_streak = 0
+    chosen_end = tail_ceiling
+    for frame_idx in range(start_check_idx, scan_i1):
+        if float(rms[frame_idx]) < dip_threshold:
+            low_streak += 1
+            if low_streak >= 2:
+                chosen_end = max(min_tail_end, (frame_idx - 1) * frame_sec)
+                break
+        else:
+            low_streak = 0
+    return round(min(upper_bound, max(min_tail_end, min(tail_ceiling, chosen_end))), 3)
+
+
+def _find_word_index_for_timestamp(
+    ordered: list[WordTimestamp],
+    target_sec: float,
+    prefer_end: bool = False,
+) -> int:
+    if not ordered:
+        return 0
+    if prefer_end:
+        return min(range(len(ordered)), key=lambda i: abs(ordered[i].end - target_sec))
+    return min(range(len(ordered)), key=lambda i: abs(ordered[i].start - target_sec))
+
+
+def _resolve_segment_range_boundaries(
+    start_seg_id: str,
+    end_seg_id: str,
+    chunk: TranscriptChunk,
+    all_words: list[WordTimestamp],
+    source_duration_sec: float,
+    min_clip_sec: float,
+    max_clip_sec: float,
+    energy_curve: Optional[tuple[np.ndarray, float]] = None,
+    baseline_rms: float = 0.0,
+) -> tuple[float, float, float, float, str]:
+    """Map Gemini segment IDs back to exact Whisper word boundaries with pre-roll & reaction tail.
+
+    Returns ``(orig_start, orig_end, snapped_start, snapped_end, end_text)``.
+    """
+    lookup = chunk.segment_lookup()
+    order_map = chunk.segment_order()
+    labels = chunk.resolved_labels()
+
+    s_id = _normalize_segment_id(start_seg_id)
+    e_id = _normalize_segment_id(end_seg_id)
+    if s_id not in lookup or e_id not in lookup:
+        raise ValueError(f"invalid_segment_id: '{start_seg_id}'..'{end_seg_id}' not in chunk.")
+
+    s_pos = order_map[s_id]
+    e_pos = order_map[e_id]
+    if e_pos < s_pos:
+        raise ValueError(f"invalid_segment_id: reversed range '{s_id}' > '{e_id}'.")
+
+    # If Gemini ended on a trailing connector, extend 1-2 segments forward if within hard max.
+    while _ends_on_trailing_connector(chunk.segments[e_pos].text) and (e_pos + 1) < len(labels):
+        next_seg = chunk.segments[e_pos + 1]
+        if (next_seg.end + END_TAIL_MIN_SEC - chunk.segments[s_pos].start) > max_clip_sec:
+            break
+        e_pos += 1
+
+    start_seg = chunk.segments[s_pos]
+    end_seg = chunk.segments[e_pos]
+    orig_start = float(start_seg.start)
+    orig_end = float(end_seg.end)
+    upper_bound = float(source_duration_sec) if source_duration_sec > 0 else orig_end + END_TAIL_MAX_SEC
+
+    if not all_words:
+        snapped_start = round(max(0.0, orig_start - START_PRE_ROLL_SEC), 3)
+        snapped_end = round(min(upper_bound, orig_end + END_TAIL_MIN_SEC), 3)
+        return orig_start, orig_end, snapped_start, snapped_end, end_seg.text
+
+    ordered = sorted(all_words, key=lambda w: (w.start, w.end))
+    if start_seg.words:
+        first_target = start_seg.words[0].start
+    else:
+        first_target = start_seg.start
+    if end_seg.words:
+        last_target = end_seg.words[-1].end
+    else:
+        last_target = end_seg.end
+
+    start_idx = _find_word_index_for_timestamp(ordered, first_target, prefer_end=False)
+    end_idx = _find_word_index_for_timestamp(ordered, last_target, prefer_end=True)
+    if end_idx < start_idx:
+        end_idx = start_idx
+
+    snapped_start = _apply_start_preroll(ordered, start_idx)
+    snapped_end = _apply_end_tail(
+        ordered=ordered,
+        end_idx=end_idx,
+        upper_bound=upper_bound,
+        energy_curve=energy_curve,
+        baseline_rms=baseline_rms,
+    )
+    if (snapped_end - snapped_start) > max_clip_sec:
+        snapped_end = round(
+            max(
+                ordered[end_idx].end,
+                min(snapped_end, snapped_start + max_clip_sec),
+            ),
+            3,
+        )
+
+    return orig_start, orig_end, snapped_start, snapped_end, end_seg.text
 
 
 def snap_clip_to_word_boundaries(
@@ -504,6 +879,7 @@ def deduplicate_and_rank_clips(
     candidates: list[ClipPlan],
     max_clips: int,
     overlap_threshold: float = 0.4,
+    rejection_counts: Optional[Counter[str]] = None,
 ) -> list[ClipPlan]:
     """Deduplicate overlapping candidates and select top ``max_clips`` by virality_score."""
     ranked = sorted(
@@ -524,11 +900,20 @@ def deduplicate_and_rank_clips(
                 min_dur = min(cand_dur, kept.end_sec - kept.start_sec)
                 if min_dur > 0 and (overlap / min_dur) >= overlap_threshold:
                     is_duplicate = True
+                    if rejection_counts is not None:
+                        rejection_counts["duplicate_overlap"] += 1
+                    print(
+                        f"[DIRECTOR][REJECT] '{candidate.hook_title}' "
+                        f"({candidate.start_sec:.1f}-{candidate.end_sec:.1f}s): "
+                        f"duplicate_overlap ({overlap:.1f}s with '{kept.hook_title}')"
+                    )
                     break
         if not is_duplicate:
-            selected.append(candidate)
             if len(selected) >= max_clips:
-                break
+                if rejection_counts is not None:
+                    rejection_counts["max_clips_cap"] += 1
+                continue
+            selected.append(candidate)
 
     final_clips: list[ClipPlan] = []
     for idx, clip in enumerate(selected, start=1):
@@ -552,20 +937,51 @@ def _normalize_candidate_to_clip_plan(
     source_duration_sec: float,
     min_clip_sec: float,
     clip_index: int,
+    chunk: Optional[TranscriptChunk] = None,
+    max_clip_sec: float = DIRECTOR_HARD_MAX_CLIP_SEC,
+    energy_curve: Optional[tuple[np.ndarray, float]] = None,
+    baseline_rms: float = 0.0,
 ) -> ClipPlan:
-    """Snap timings, align cues, and strictly validate a candidate into ClipPlan."""
-    orig_start = float(raw_clip["start_sec"])
-    orig_end = float(raw_clip["end_sec"])
+    """Snap timings (preferring segment IDs), align cues, and validate into ClipPlan."""
+    end_text = ""
+    if chunk is not None and (
+        raw_clip.get("start_segment_id") or raw_clip.get("end_segment_id")
+    ):
+        orig_start, orig_end, snapped_start, snapped_end, end_text = (
+            _resolve_segment_range_boundaries(
+                start_seg_id=str(raw_clip.get("start_segment_id", "")),
+                end_seg_id=str(raw_clip.get("end_segment_id", "")),
+                chunk=chunk,
+                all_words=words,
+                source_duration_sec=source_duration_sec,
+                min_clip_sec=min_clip_sec,
+                max_clip_sec=max_clip_sec,
+                energy_curve=energy_curve,
+                baseline_rms=baseline_rms,
+            )
+        )
+    else:
+        orig_start = float(raw_clip["start_sec"])
+        orig_end = float(raw_clip["end_sec"])
+        snapped_start, snapped_end = snap_clip_to_word_boundaries(
+            start_sec=orig_start,
+            end_sec=orig_end,
+            words=words,
+            min_duration_sec=min_clip_sec,
+            max_duration_sec=max_clip_sec,
+            source_duration_sec=source_duration_sec,
+        )
 
-    snapped_start, snapped_end = snap_clip_to_word_boundaries(
-        start_sec=orig_start,
-        end_sec=orig_end,
-        words=words,
-        min_duration_sec=min_clip_sec,
-        max_duration_sec=MAX_CLIP_DURATION_SEC,
-        source_duration_sec=source_duration_sec,
-    )
     snapped_duration = round(snapped_end - snapped_start, 3)
+    if snapped_duration < min_clip_sec or snapped_duration > max_clip_sec:
+        raise ValueError(
+            f"duration_out_of_range: {snapped_duration:.1f}s outside "
+            f"[{min_clip_sec:.0f}s, {max_clip_sec:.0f}s]."
+        )
+    if end_text and _ends_on_trailing_connector(end_text):
+        raise ValueError(
+            f"trailing_connector: ending segment terminates mid-thought ('{end_text[-40:]}')."
+        )
 
     broll_cuts, sfx_cues = _align_cues_to_snapped_window(
         raw_broll=list(raw_clip.get("broll_cuts") or []),
@@ -582,6 +998,18 @@ def _normalize_candidate_to_clip_plan(
     raw_mood = str(raw_clip.get("mood") or raw_clip.get("bgm_mood") or "podcast").strip().lower()
     normalized_mood: ClipMood = _LEGACY_MOOD_MAP.get(raw_mood, "podcast")
 
+    reasoning_parts: list[str] = []
+    hook_summary = str(raw_clip.get("hook_summary", "")).strip()
+    payoff_check = str(raw_clip.get("payoff_check", "")).strip()
+    base_reason = str(raw_clip.get("reasoning", "")).strip()
+    if hook_summary:
+        reasoning_parts.append(f"Hook: {hook_summary}")
+    if payoff_check:
+        reasoning_parts.append(f"Payoff: {payoff_check}")
+    if base_reason:
+        reasoning_parts.append(base_reason)
+    combined_reasoning = " | ".join(reasoning_parts)[:1000]
+
     return ClipPlan(
         clip_id=_slug_clip_id(clip_index, hook_title),
         start_sec=snapped_start,
@@ -595,7 +1023,7 @@ def _normalize_candidate_to_clip_plan(
         bgm_mood=normalized_mood,
         broll_cuts=broll_cuts,
         sfx_cues=sfx_cues,
-        reasoning=str(raw_clip.get("reasoning", "")).strip()[:1000],
+        reasoning=combined_reasoning,
     )
 
 
@@ -676,6 +1104,7 @@ def filter_overlapping_excluded_ranges(
     excluded_ranges: Optional[list[list[float]]],
     max_overlap_sec: float = 5.0,
     max_overlap_ratio: float = 0.15,
+    rejection_counts: Optional[Counter[str]] = None,
 ) -> list[ClipPlan]:
     """Hard post-filter rejecting any clip overlapping excluded_ranges by >5s or >15%."""
     if not excluded_ranges:
@@ -699,10 +1128,25 @@ def filter_overlapping_excluded_ranges(
             if overlap > 0.0:
                 if overlap > max_overlap_sec or (overlap / clip_dur) > max_overlap_ratio:
                     rejected = True
+                    if rejection_counts is not None:
+                        rejection_counts["excluded_range"] += 1
+                    print(
+                        f"[DIRECTOR][REJECT] '{clip.hook_title}' "
+                        f"({clip.start_sec:.1f}-{clip.end_sec:.1f}s): "
+                        f"excluded_range (overlap={overlap:.1f}s with [{ex_start:.1f}-{ex_end:.1f}s])"
+                    )
                     break
         if not rejected:
             kept.append(clip)
     return kept
+
+
+def _classify_rejection_reason(exc: Exception) -> str:
+    msg = str(exc)
+    for key in ("invalid_segment_id", "duration_out_of_range", "trailing_connector"):
+        if key in msg:
+            return key
+    return "schema_error"
 
 
 def _format_excluded_ranges_prompt(excluded_ranges: Optional[list[list[float]]]) -> str:
@@ -724,7 +1168,12 @@ def _parse_and_validate_chunk_response(
     chunk_words: list[WordTimestamp],
     source_duration_sec: float,
     min_clip_sec: float,
-) -> tuple[list[ClipPlan], bool]:
+    chunk: Optional[TranscriptChunk] = None,
+    max_clip_sec: float = DIRECTOR_HARD_MAX_CLIP_SEC,
+    energy_curve: Optional[tuple[np.ndarray, float]] = None,
+    baseline_rms: float = 0.0,
+    rejection_counts: Optional[Counter[str]] = None,
+) -> tuple[list[ClipPlan], bool, int]:
     cleaned = _strip_json_fences(raw_text)
     payload = json.loads(cleaned)
     if not isinstance(payload, dict):
@@ -735,9 +1184,10 @@ def _parse_and_validate_chunk_response(
         raise ValueError("Gemini JSON must contain a 'clips' list.")
     if not raw_clips:
         if exhausted_flag:
-            return [], True
+            return [], True, 0
         raise ValueError("Gemini JSON returned empty 'clips' without exhausted=true.")
 
+    proposed_count = len(raw_clips)
     validated: list[ClipPlan] = []
     errors: list[str] = []
     for idx, raw_clip in enumerate(raw_clips, start=1):
@@ -749,16 +1199,24 @@ def _parse_and_validate_chunk_response(
                     source_duration_sec=source_duration_sec,
                     min_clip_sec=min_clip_sec,
                     clip_index=idx,
+                    chunk=chunk,
+                    max_clip_sec=max_clip_sec,
+                    energy_curve=energy_curve,
+                    baseline_rms=baseline_rms,
                 )
             )
         except Exception as exc:
-            errors.append(f"clips[{idx - 1}]: {exc}")
+            reason = _classify_rejection_reason(exc)
+            if rejection_counts is not None:
+                rejection_counts[reason] += 1
+            errors.append(f"clips[{idx - 1}] ({reason}): {exc}")
+            print(f"[DIRECTOR][REJECT] clips[{idx - 1}]: {reason} -> {exc}")
 
     if not validated:
         if exhausted_flag:
-            return [], True
+            return [], True, proposed_count
         raise ValueError("No valid clips passed schema validation: " + "; ".join(errors))
-    return validated, exhausted_flag
+    return validated, exhausted_flag, proposed_count
 
 
 def _request_chunk_candidates(
@@ -771,35 +1229,43 @@ def _request_chunk_candidates(
     min_clip_sec: float,
     language: str,
     excluded_ranges: Optional[list[list[float]]] = None,
-) -> tuple[list[ClipPlan], bool]:
+    max_clip_sec: float = DIRECTOR_HARD_MAX_CLIP_SEC,
+    energy_curve: Optional[tuple[np.ndarray, float]] = None,
+    baseline_rms: float = 0.0,
+    rejection_counts: Optional[Counter[str]] = None,
+) -> tuple[list[ClipPlan], bool, int]:
     """Call Gemini for one chunk with 1 automatic JSON repair/retry pass."""
     chunk_span = chunk.end_sec - chunk.start_sec
     chunk_words: list[WordTimestamp] = []
     for seg in chunk.segments:
         chunk_words.extend(seg.words)
 
-    # Filter excluded ranges relevant to this chunk window for clarity
     chunk_excluded = [
         r
         for r in (excluded_ranges or [])
         if len(r) >= 2 and float(r[1]) > chunk.start_sec and float(r[0]) < chunk.end_sec
     ]
     excluded_block = _format_excluded_ranges_prompt(chunk_excluded)
+    laugh_count = len(chunk.laugh_peak_labels)
 
     prompt = (
         f"Source video title: {source_title}\n"
         f"Detected spoken language: {language}\n"
         f"Total video duration: {source_duration_sec:.2f}s\n"
         f"Analyzing chunk #{chunk.index + 1}: {chunk.start_sec:.2f}s to "
-        f"{chunk.end_sec:.2f}s ({chunk_span:.1f}s)\n\n"
+        f"{chunk.end_sec:.2f}s ({chunk_span:.1f}s) | Detected [LAUGH_PEAK] markers: {laugh_count}\n\n"
         f"{excluded_block}"
-        f"Select up to {target_candidates} best non-overlapping complete-arc viral clips "
-        f"(Hook -> Setup -> Punchline/Full Answer -> Reaction) within this window "
-        f"(each strictly {int(min_clip_sec)}-{int(MAX_CLIP_DURATION_SEC)}s).\n"
+        f"Select up to {target_candidates} best non-overlapping joke/story-complete viral clips "
+        f"(Hook -> Setup -> Punchline/Full Answer -> Reaction) within this window.\n"
+        f"Target duration: {int(min_clip_sec)}-{int(DIRECTOR_TARGET_MAX_CLIP_SEC)}s "
+        f"(hard max {int(max_clip_sec)}s to stay <=45 MB).\n"
+        f"Use exact segment IDs (`start_segment_id`, `end_segment_id`) from the transcript lines below, "
+        f"include 1-line `hook_summary` and `payoff_check`, forbid orphan callbacks/pronouns at start "
+        f"or trailing connectors at end.\n"
         f"Remember: hook_title <= {MAX_HOOK_WORDS} words, mood in "
         f"(comedy|energetic|dramatic|podcast), max 2-3 literal English broll_cuts "
         f"(2.0-3.0s each, NEVER in first 3s or final 6s).\n\n"
-        f"TIMESTAMPED TRANSCRIPT:\n{chunk.render_prompt_text()}"
+        f"NUMBERED TRANSCRIPT:\n{chunk.render_prompt_text()}"
     )
 
     raw_text = _call_gemini_structured(client=client, model_name=model_name, prompt=prompt)
@@ -809,6 +1275,11 @@ def _request_chunk_candidates(
             chunk_words=chunk_words,
             source_duration_sec=source_duration_sec,
             min_clip_sec=min_clip_sec,
+            chunk=chunk,
+            max_clip_sec=max_clip_sec,
+            energy_curve=energy_curve,
+            baseline_rms=baseline_rms,
+            rejection_counts=rejection_counts,
         )
     except (json.JSONDecodeError, ValueError, KeyError, ValidationError) as first_err:
         repair_prompt = (
@@ -816,7 +1287,9 @@ def _request_chunk_candidates(
             f"Validation error: {first_err}\n\n"
             f"Rules reminder:\n"
             f"- Return JSON object with keys 'exhausted' (bool) and 'clips' (list).\n"
-            f"- Each clip duration MUST be strictly {min_clip_sec:.0f}-{MAX_CLIP_DURATION_SEC:.0f}s.\n"
+            f"- Use exact valid 'start_segment_id' and 'end_segment_id' from the chunk (e.g. 'S001'..'S014').\n"
+            f"- Include 1-line 'hook_summary' and 'payoff_check'.\n"
+            f"- Each clip duration MUST be strictly {min_clip_sec:.0f}-{max_clip_sec:.0f}s.\n"
             f"- Each hook_title MUST have AT MOST {MAX_HOOK_WORDS} words.\n"
             f"- All broll_cuts must be non-overlapping English Pixabay queries (2.0-3.0s each).\n"
             f"- All sfx_cues timestamp_offset must be < clip duration.\n\n"
@@ -833,6 +1306,11 @@ def _request_chunk_candidates(
             chunk_words=chunk_words,
             source_duration_sec=source_duration_sec,
             min_clip_sec=min_clip_sec,
+            chunk=chunk,
+            max_clip_sec=max_clip_sec,
+            energy_curve=energy_curve,
+            baseline_rms=baseline_rms,
+            rejection_counts=rejection_counts,
         )
 
 
@@ -844,6 +1322,7 @@ def direct_clips_with_exhaustion(
     excluded_ranges: Optional[list[list[float]]] = None,
     api_key: Optional[str] = None,
     model_name: Optional[str] = None,
+    audio_path: Optional[Path] = None,
 ) -> tuple[list[ClipPlan], bool]:
     """Select unused high-retention clips and return ``(clips, is_exhausted)``."""
     if max_clips < 1:
@@ -866,19 +1345,35 @@ def direct_clips_with_exhaustion(
         else MIN_CLIP_DURATION_SEC
     )
 
-    chunks = chunk_transcript(transcript)
+    energy_curve = analyze_audio_energy_curve(audio_path)
+    global_labels = [f"S{i:03d}" for i in range(1, len(transcript.segments) + 1)]
+    laugh_peaks = detect_laugh_peaks(transcript.segments, energy_curve, segment_labels=global_labels)
+    baseline_rms = (
+        _compute_baseline_speech_rms(transcript.segments, energy_curve)
+        if energy_curve is not None
+        else 0.0
+    )
+
+    chunks = chunk_transcript(transcript, laugh_peak_labels=laugh_peaks)
     if not chunks:
         return [], True
+
+    print(
+        f"[DIRECTOR] Transcript ready: {len(transcript.segments)} segments, "
+        f"{len(chunks)} chunk(s), {len(laugh_peaks)} [LAUGH_PEAK] markers detected."
+    )
 
     from google import genai
 
     client = genai.Client(api_key=resolved_key)
     candidates_per_chunk = (
-        max_clips if len(chunks) == 1 else max(2, min(5, max_clips))
+        max_clips if len(chunks) == 1 else max(2, min(6, max_clips))
     )
 
     all_candidates: list[ClipPlan] = []
     chunk_errors: list[str] = []
+    rejection_counts: Counter[str] = Counter()
+    total_proposed = 0
     any_exhausted_flag = False
     chunks_run = 0
     exhausted_chunks = 0
@@ -888,7 +1383,7 @@ def direct_clips_with_exhaustion(
             continue
         chunks_run += 1
         try:
-            chunk_clips, chunk_exhausted = _request_chunk_candidates(
+            chunk_clips, chunk_exhausted, proposed = _request_chunk_candidates(
                 client=client,
                 model_name=resolved_model,
                 chunk=chunk,
@@ -898,7 +1393,12 @@ def direct_clips_with_exhaustion(
                 min_clip_sec=min_clip_sec,
                 language=transcript.language,
                 excluded_ranges=excluded_ranges,
+                max_clip_sec=DIRECTOR_HARD_MAX_CLIP_SEC,
+                energy_curve=energy_curve,
+                baseline_rms=baseline_rms,
+                rejection_counts=rejection_counts,
             )
+            total_proposed += proposed
             if chunk_exhausted:
                 exhausted_chunks += 1
                 any_exhausted_flag = True
@@ -916,8 +1416,19 @@ def direct_clips_with_exhaustion(
     unused_candidates = filter_overlapping_excluded_ranges(
         all_candidates,
         excluded_ranges=excluded_ranges,
+        rejection_counts=rejection_counts,
     )
-    selected_clips = deduplicate_and_rank_clips(unused_candidates, max_clips=max_clips)
+    selected_clips = deduplicate_and_rank_clips(
+        unused_candidates,
+        max_clips=max_clips,
+        rejection_counts=rejection_counts,
+    )
+
+    print(
+        f"[DIRECTOR] Selection breakdown: proposed={total_proposed} | "
+        f"kept={len(selected_clips)}/{max_clips} | "
+        f"rejected={dict(rejection_counts) if rejection_counts else '{}'}"
+    )
 
     all_chunks_flagged = chunks_run > 0 and exhausted_chunks >= chunks_run
     is_exhausted = (len(selected_clips) == 0) or all_chunks_flagged or (
@@ -938,6 +1449,7 @@ def generate_clip_manifest(
     channel_name: Optional[str] = None,
     output_path: Optional[Path] = None,
     excluded_ranges: Optional[list[list[float]]] = None,
+    audio_path: Optional[Path] = None,
 ) -> ClipManifest:
     """Analyze transcript via Gemini (chunked for long videos) and save ClipManifest."""
     if source_duration_sec < MIN_CLIP_DURATION_SEC:
@@ -954,6 +1466,7 @@ def generate_clip_manifest(
         excluded_ranges=excluded_ranges,
         api_key=api_key,
         model_name=model_name,
+        audio_path=audio_path,
     )
     if not selected_clips:
         raise RuntimeError(

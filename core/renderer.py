@@ -150,7 +150,21 @@ def compress_mp4_to_target_size(
     return resolved.stat().st_size
 
 
-def _encoder_args(encoder: str, fps: int, max_video_kbps: int) -> list[str]:
+def compute_dynamic_crf(duration_sec: float) -> int:
+    """Scale libx264 CRF slightly upward on 60-90s clips to stay crisp and <=45 MB."""
+    if duration_sec >= 75.0:
+        return 26
+    if duration_sec >= 60.0:
+        return 25
+    return 23
+
+
+def _encoder_args(
+    encoder: str,
+    fps: int,
+    max_video_kbps: int,
+    crf: int = 23,
+) -> list[str]:
     """Build CPU libx264 encoding arguments optimized for 1080x1920 Shorts/Reels."""
     del encoder
     bufsize_kbps = max_video_kbps * 2
@@ -160,7 +174,7 @@ def _encoder_args(encoder: str, fps: int, max_video_kbps: int) -> list[str]:
         "-preset",
         "veryfast",
         "-crf",
-        "23",
+        str(int(crf)),
         "-maxrate",
         f"{max_video_kbps}k",
         "-bufsize",
@@ -269,6 +283,7 @@ def render_transformative_clip(
         else (float(env_max_mb) if env_max_mb else DEFAULT_MAX_CLIP_SIZE_MB)
     )
     max_video_kbps = compute_max_video_bitrate_kbps(clip_dur, target_mb=target_size_mb)
+    crf_value = compute_dynamic_crf(clip_dur)
 
     reframe_filter = build_reframe_filter(
         keyframes=keyframes,
@@ -322,7 +337,7 @@ def render_transformative_clip(
             "[vout]",
             "-map",
             f"{audio_input_idx}:a",
-            *_encoder_args(encoder_used, config.fps, max_video_kbps),
+            *_encoder_args(encoder_used, config.fps, max_video_kbps, crf=crf_value),
             "-c:a",
             "aac",
             "-b:a",
@@ -370,7 +385,7 @@ def render_transformative_clip(
 
     print(
         f"  [RENDERED] {output_resolved.name} | {clip_dur:.1f}s | {final_mb:.2f} MB | "
-        f"encoder={encoder_used} | maxrate={max_video_kbps}k"
+        f"encoder={encoder_used} | crf={crf_value} | maxrate={max_video_kbps}k"
     )
 
     result_kwargs = dict(

@@ -13,18 +13,34 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from collections import Counter  # noqa: E402
+import json  # noqa: E402
+
+from core.audio_mixer import (  # noqa: E402
+    _compute_bgm_fade_durations,
+    _compute_effective_bgm_volume_db,
+    _resolve_opening_sfx_hook,
+)
 from core.config import get_settings, is_configured_value  # noqa: E402
 from core.director import (  # noqa: E402
+    DIRECTOR_HARD_MAX_CLIP_SEC,
     END_TAIL_BUFFER_SEC,
+    END_TAIL_MAX_SEC,
+    END_TAIL_MIN_SEC,
     START_PRE_ROLL_SEC,
     _align_cues_to_snapped_window,
+    _ends_on_trailing_connector,
+    _parse_and_validate_chunk_response,
+    analyze_audio_energy_curve,
     chunk_transcript,
     deduplicate_and_rank_clips,
+    detect_laugh_peaks,
     generate_clip_manifest,
     snap_clip_to_word_boundaries,
 )
 from core.ingest import build_job_id, extract_audio_wav, probe_video_metadata  # noqa: E402
 from core.models import BRollCut, ClipManifest, ClipPlan, SFXCue  # noqa: E402
+from core.renderer import compute_dynamic_crf  # noqa: E402
 from core.transcribe import (  # noqa: E402
     TranscriptResult,
     TranscriptSegment,
@@ -101,7 +117,7 @@ def test_word_boundary_snapping() -> None:
         max_duration_sec=115.0,
         source_duration_sec=total_dur,
     )
-    # Must snap start to sentence start (5.200s) minus -0.12s pre-roll (5.080s)
+    # Must snap start to sentence start (5.200s) minus 0.20s pre-roll (5.000s)
     assert snapped_start <= 5.200 and abs((5.200 - snapped_start) - START_PRE_ROLL_SEC) < 0.015, (
         f"Unexpected pre-roll start: {snapped_start}"
     )
@@ -154,11 +170,11 @@ def test_mid_sentence_silence_snapping_and_broll_guards() -> None:
         max_duration_sec=115.0,
         source_duration_sec=total_dur,
     )
-    # Start must snap back to hook sentence start (4.0s) minus 0.12s = 3.88s
+    # Start must snap back to hook sentence start (4.0s) minus 0.20s pre-roll = 3.80s
     assert abs(snapped_s - (4.0 - START_PRE_ROLL_SEC)) < 0.05, (
-        f"Expected start ~3.88s (sentence start - 0.12s), got {snapped_s}"
+        f"Expected start ~{4.0 - START_PRE_ROLL_SEC:.2f}s (sentence start - {START_PRE_ROLL_SEC:.2f}s), got {snapped_s}"
     )
-    # End must extend past mid-punchline 32.2s to the end of "exposure." + 0.25s tail!
+    # End must extend past mid-punchline 32.2s to the end of "exposure." + 1.2s reaction tail (clamped before 35.8s)!
     exposure_word = next(w for w in words if w.word == "exposure.")
     expected_end = round(exposure_word.end + END_TAIL_BUFFER_SEC, 3)
     assert snapped_e > 32.2, f"Expected end to extend past mid-punchline 32.2s, got {snapped_e}"
@@ -451,6 +467,194 @@ def test_live_gemini_director() -> None:
         print(f"       Sample English B-roll queries: {sample_queries}")
 
 
+def test_segment_id_laugh_peaks_audio_mix_and_dynamic_crf() -> None:
+    import wave
+
+    import numpy as np
+
+    sentences = [
+        (0.0, "Wait let me tell you a wild airport story.", 0.36),
+        (5.0, "The security officer opened my tiny backpack yesterday.", 0.38),
+        (11.0, "He pulled out four steel tiffins packed by mom.", 0.38),
+        (17.0, "Then he looked at me very seriously and asked.", 0.38),
+        (23.0, "Is this a carry on bag or a wedding buffet.", 0.38),
+        (29.0, "I told him even terrorists fear my mom's achar!", 0.38),
+        # 2.9s pause after S006 (ends ~32.6s -> S007 starts at 35.5s) containing crowd laughter!
+        (35.5, "Okay next joke about Delhi traffic.", 0.38),
+    ]
+    segs, words = _build_word_stream(sentences)
+    total_dur = words[-1].end + 1.0
+    punch_end = segs[5].end
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        wav_path = tmp_path / "comedy_rms.wav"
+        sr = 16000
+        n = int(sr * total_dur)
+        t = np.linspace(0.0, total_dur, n, endpoint=False)
+        sig = np.zeros(n, dtype=np.float32)
+
+        # Baseline speech energy during spoken segments
+        for seg in segs:
+            mask = (t >= seg.start) & (t <= seg.end)
+            sig[mask] = 0.18 * np.sin(2.0 * np.pi * 220.0 * t[mask])
+
+        # Crowd laughter spike during [punch_end + 0.1s, punch_end + 1.95s]
+        laugh_mask = (t >= punch_end + 0.10) & (t <= punch_end + 1.95)
+        sig[laugh_mask] = 0.30 * np.sin(2.0 * np.pi * 520.0 * t[laugh_mask])
+
+        pcm = np.clip(sig * 32767.0, -32768, 32767).astype("<i2")
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+
+        energy = analyze_audio_energy_curve(wav_path)
+        assert energy is not None, "Expected valid RMS curve"
+        labels = [f"S{i:03d}" for i in range(1, len(segs) + 1)]
+        peaks = detect_laugh_peaks(segs, energy, segment_labels=labels)
+        assert "S006" in peaks, f"Expected S006 laugh peak, got {peaks}"
+        assert "S001" not in peaks and "S002" not in peaks, f"Unexpected false laugh peaks: {peaks}"
+
+        tx = TranscriptResult(
+            language="en",
+            duration_sec=total_dur,
+            segments=segs,
+            words=words,
+        )
+        chunks = chunk_transcript(tx, laugh_peak_labels=peaks)
+        rendered_prompt = chunks[0].render_prompt_text()
+        assert "[S001 |" in rendered_prompt and "[LAUGH_PEAK]" in rendered_prompt
+
+        # Verify segment-ID resolution, reaction tail extension into laugh peak,
+        # legacy float fallback, and detailed rejection counting.
+        assert _ends_on_trailing_connector("And then he said aur phir")
+        assert _ends_on_trailing_connector("toh...")
+        assert not _ends_on_trailing_connector("Is this a wedding buffet!")
+
+        payload = json.dumps(
+            {
+                "exhausted": False,
+                "clips": [
+                    {
+                        "start_segment_id": "S001",
+                        "end_segment_id": "S006",
+                        "hook_summary": "Cold open airport tiffin bag story.",
+                        "payoff_check": "Complete setup to mom achar punchline + laugh peak.",
+                        "virality_score": 92,
+                        "hook_title": "Airport Security Found Mom Tiffin Pack",
+                        "caption_text": "Every Indian traveler relates to this moment.",
+                        "hashtags": ["#standup", "#comedy", "#reels"],
+                        "mood": "comedy",
+                        "bgm_mood": "comedy",
+                        "broll_cuts": [
+                            {"start_offset": 6.0, "duration": 2.5, "search_query": "airport security bag", "transition": "crossfade"}
+                        ],
+                        "sfx_cues": [],
+                        "reasoning": "Strong relatable premise and clean punchline.",
+                    },
+                    {
+                        # Invalid segment ID -> must be rejected & counted
+                        "start_segment_id": "S999",
+                        "end_segment_id": "S999",
+                        "hook_summary": "Bad ID",
+                        "payoff_check": "N/A",
+                        "virality_score": 50,
+                        "hook_title": "Bad Segment Id Clip",
+                        "caption_text": "Should fail.",
+                        "hashtags": ["#fail"],
+                        "mood": "comedy",
+                        "bgm_mood": "comedy",
+                        "broll_cuts": [],
+                        "sfx_cues": [],
+                        "reasoning": "Bad id test.",
+                    },
+                    {
+                        # Legacy raw float fallback (must still parse cleanly)
+                        "start_sec": 0.0,
+                        "end_sec": 32.0,
+                        "virality_score": 80,
+                        "hook_title": "Legacy Float Timestamp Fallback Works",
+                        "caption_text": "Backward compatibility check.",
+                        "hashtags": ["#comedy", "#shorts"],
+                        "mood": "comedy",
+                        "bgm_mood": "comedy",
+                        "broll_cuts": [],
+                        "sfx_cues": [],
+                        "reasoning": "Legacy fallback.",
+                    },
+                    {
+                        # Too short (S001..S002 ~9s < 28s) -> must be rejected as duration_out_of_range
+                        "start_segment_id": "S001",
+                        "end_segment_id": "S002",
+                        "hook_summary": "Too short",
+                        "payoff_check": "Incomplete",
+                        "virality_score": 60,
+                        "hook_title": "Too Short Clip Here",
+                        "caption_text": "Should reject for duration.",
+                        "hashtags": ["#short"],
+                        "mood": "comedy",
+                        "bgm_mood": "comedy",
+                        "broll_cuts": [],
+                        "sfx_cues": [],
+                        "reasoning": "Short test.",
+                    },
+                ],
+            }
+        )
+        counts: Counter[str] = Counter()
+        baseline = float(np.median([0.18]))
+        valid_clips, _exh, proposed = _parse_and_validate_chunk_response(
+            raw_text=payload,
+            chunk_words=words,
+            source_duration_sec=total_dur,
+            min_clip_sec=28.0,
+            chunk=chunks[0],
+            max_clip_sec=DIRECTOR_HARD_MAX_CLIP_SEC,
+            energy_curve=energy,
+            baseline_rms=baseline,
+            rejection_counts=counts,
+        )
+        assert proposed == 4
+        assert len(valid_clips) == 2, f"Expected 2 valid clips, got {len(valid_clips)}"
+        assert counts["invalid_segment_id"] == 1
+        assert counts["duration_out_of_range"] == 1
+
+        seg_clip = valid_clips[0]
+        assert seg_clip.start_sec == 0.0
+        # Tail must extend past min 1.2s to cover the 1.95s laugh burst, without passing 35.5 - 0.04
+        assert (punch_end + END_TAIL_MIN_SEC) <= seg_clip.end_sec <= min(punch_end + END_TAIL_MAX_SEC, 35.46), (
+            f"Unexpected reaction tail end={seg_clip.end_sec:.3f} (punch_end={punch_end:.3f})"
+        )
+        assert "Hook:" in seg_clip.reasoning and "Payoff:" in seg_clip.reasoning
+
+        # Audio mixer fade/volume/opening-SFX checks
+        fade_in, fade_out = _compute_bgm_fade_durations(35.0)
+        assert fade_in == 0.30 and 0.80 <= fade_out <= 1.20
+        assert _compute_effective_bgm_volume_db("comedy", -16.0) == -18.0
+        assert _compute_effective_bgm_volume_db("energetic", -14.0) == -16.0
+        empty_sfx = tmp_path / "empty_sfx"
+        empty_sfx.mkdir()
+        assert _resolve_opening_sfx_hook([], empty_sfx) is None
+        pop_sfx = tmp_path / "pop_sfx"
+        pop_sfx.mkdir()
+        (pop_sfx / "pop.wav").write_bytes(b"RIFF")
+        hook = _resolve_opening_sfx_hook([], pop_sfx)
+        assert hook is not None and hook[0].timestamp_offset == 0.0 and hook[0].volume_db == -16.0
+        assert _resolve_opening_sfx_hook([SFXCue(timestamp_offset=0.1, sfx_type="boom", volume_db=-8.0)], pop_sfx) is None
+
+        # Dynamic CRF checks for <=45 MB longer clips
+        assert compute_dynamic_crf(35.0) == 23
+        assert compute_dynamic_crf(65.0) == 25
+        assert compute_dynamic_crf(85.0) == 26
+
+    print(
+        f"[PASS] Segment-ID selection, RMS laugh peaks ({sorted(peaks)}), dynamic reaction tail, "
+        f"rejection breakdown ({dict(counts)}), comedy audio mix helpers, and dynamic CRF verified."
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run ClipForge-OS Phase 2 verification tests.")
     parser.add_argument(
@@ -466,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     test_imports_and_requirements()
     test_word_boundary_snapping()
     test_mid_sentence_silence_snapping_and_broll_guards()
+    test_segment_id_laugh_peaks_audio_mix_and_dynamic_crf()
     test_long_transcript_chunking_and_dedup()
     test_cache_and_ffmpeg_space_paths()
     test_wav_to_float32_loader()
