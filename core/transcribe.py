@@ -19,13 +19,70 @@ from core.ingest import find_ffmpeg_binary, find_ffprobe_binary
 logger = logging.getLogger(__name__)
 
 GROQ_DEFAULT_MODEL = "whisper-large-v3-turbo"
+GROQ_FALLBACK_MODEL = "whisper-large-v3"
 GROQ_ALLOWED_MODELS = {
     "whisper-large-v3-turbo",
     "whisper-large-v3",
     "distil-whisper-large-v3-en",
 }
 GROQ_MAX_AUDIO_BYTES = 24 * 1024 * 1024  # Safely under Groq's 25 MB upload limit
-GROQ_CHUNK_SECONDS = 1800  # 30-minute chunks when splitting oversized audio
+MAX_AUDIO_SLICE_SEC = 1440  # 24 min/run max (leaves 360s headroom under Groq's 1800s/hr ASPH cap)
+AUDIO_SLICE_OVERLAP_SEC = 30  # 30s overlap across sequential windows so jokes aren't split
+GROQ_CHUNK_SECONDS = MAX_AUDIO_SLICE_SEC
+
+
+class GroqQuotaExhaustedError(RuntimeError):
+    """Raised when Groq returns 413/429 ASPH/rate-limit errors even after model fallback."""
+
+
+def is_groq_quota_error(exc: Exception) -> bool:
+    """Return True when an exception indicates Groq 413/429 rate-limit or ASPH exhaustion."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code in (413, 429):
+        return True
+    response = getattr(exc, "response", None)
+    if response is not None and getattr(response, "status_code", None) in (413, 429):
+        return True
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "413",
+            "429",
+            "rate_limit_exceeded",
+            "rate limit",
+            "asph",
+            "audio seconds per hour",
+            "too many requests",
+            "seconds of audio per hour",
+        )
+    )
+
+
+def compute_audio_windows(
+    total_duration_sec: float,
+    max_slice_sec: float = MAX_AUDIO_SLICE_SEC,
+    overlap_sec: float = AUDIO_SLICE_OVERLAP_SEC,
+) -> list[tuple[float, float]]:
+    """Split a long video duration into sequential <=24-min windows with 30s overlap."""
+    dur = max(0.0, float(total_duration_sec))
+    if dur <= 0.0:
+        return []
+    slice_len = max(60.0, float(max_slice_sec))
+    overlap = max(0.0, min(float(overlap_sec), slice_len * 0.25))
+    if dur <= slice_len:
+        return [(0.0, round(dur, 3))]
+
+    step = slice_len - overlap
+    windows: list[tuple[float, float]] = []
+    start = 0.0
+    while start < dur:
+        end = min(dur, start + slice_len)
+        windows.append((round(start, 3), round(end, 3)))
+        if end >= dur:
+            break
+        start += step
+    return windows
 
 
 class WordTimestamp(BaseModel):
@@ -217,24 +274,33 @@ def load_wav_as_float32(audio_path: Path, target_sample_rate: int = 16000) -> np
     return audio_array
 
 
-def extract_compressed_mp3_for_groq(input_path: Path, output_mp3: Path) -> Path:
-    """Extract 16kHz mono 32kbps MP3 optimized for Groq Whisper's 25 MB upload limit."""
+def extract_audio_slice_mp3_for_groq(
+    input_path: Path,
+    output_mp3: Path,
+    start_sec: float = 0.0,
+    duration_sec: Optional[float] = None,
+) -> Path:
+    """Extract a bounded 16kHz mono 32kbps MP3 slice optimized for Groq Whisper limits."""
     ffmpeg_exe = find_ffmpeg_binary()
     output_mp3.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-i",
-        str(input_path.resolve()),
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-b:a",
-        "32k",
-        str(output_mp3.resolve()),
-    ]
+    cmd: list[str] = [ffmpeg_exe, "-y"]
+    if start_sec > 0.0:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    cmd.extend(["-i", str(input_path.resolve())])
+    if duration_sec is not None and duration_sec > 0.0:
+        cmd.extend(["-t", f"{duration_sec:.3f}"])
+    cmd.extend(
+        [
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "32k",
+            str(output_mp3.resolve()),
+        ]
+    )
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -245,9 +311,14 @@ def extract_compressed_mp3_for_groq(input_path: Path, output_mp3: Path) -> Path:
     if proc.returncode != 0 or not output_mp3.is_file() or output_mp3.stat().st_size == 0:
         stderr_tail = (proc.stderr or "").strip()[-400:]
         raise RuntimeError(
-            f"FFmpeg MP3 extraction for Groq failed (exit {proc.returncode}): {stderr_tail}"
+            f"FFmpeg MP3 slice extraction for Groq failed (exit {proc.returncode}): {stderr_tail}"
         )
     return output_mp3.resolve()
+
+
+def extract_compressed_mp3_for_groq(input_path: Path, output_mp3: Path) -> Path:
+    """Extract 16kHz mono 32kbps MP3 optimized for Groq Whisper's 25 MB upload limit."""
+    return extract_audio_slice_mp3_for_groq(input_path, output_mp3, start_sec=0.0, duration_sec=None)
 
 
 def _probe_audio_duration_sec(audio_path: Path) -> float:
@@ -405,6 +476,49 @@ def parse_groq_verbose_response(
     return parsed_segments, parsed_words, raw_language, raw_duration
 
 
+def _call_groq_transcription_with_fallback(
+    client: Any,
+    chunk_path: Path,
+    primary_model: str,
+    language: Optional[str] = None,
+) -> tuple[Any, str]:
+    """Call Groq Whisper and retry once with ``whisper-large-v3`` on 413/429 quota errors."""
+    model_candidates = [primary_model]
+    if primary_model != GROQ_FALLBACK_MODEL:
+        model_candidates.append(GROQ_FALLBACK_MODEL)
+
+    audio_bytes = chunk_path.read_bytes()
+    last_quota_exc: Exception | None = None
+    for idx, model_name in enumerate(model_candidates):
+        create_kwargs: dict[str, Any] = {
+            "file": (chunk_path.name, audio_bytes),
+            "model": model_name,
+            "response_format": "verbose_json",
+            "timestamp_granularities": ["word", "segment"],
+        }
+        if language:
+            create_kwargs["language"] = language
+
+        try:
+            response = client.audio.transcriptions.create(**create_kwargs)
+            return response, model_name
+        except Exception as exc:
+            if not is_groq_quota_error(exc):
+                raise
+            last_quota_exc = exc
+            if idx + 1 < len(model_candidates):
+                next_model = model_candidates[idx + 1]
+                print(
+                    f"  [GROQ][WARN] Model '{model_name}' hit 413/429 quota; "
+                    f"retrying slice once with '{next_model}'..."
+                )
+                continue
+
+    raise GroqQuotaExhaustedError(
+        f"Groq hourly audio quota reached across models {model_candidates}: {last_quota_exc}"
+    ) from last_quota_exc
+
+
 def transcribe_audio(
     audio_path: Path,
     model_size: Optional[str] = None,
@@ -416,12 +530,16 @@ def transcribe_audio(
     force_recompute: bool = False,
     api_key: Optional[str] = None,
     groq_client: Any = None,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    max_slice_sec: float = MAX_AUDIO_SLICE_SEC,
+    enforce_duration_cap: bool = True,
 ) -> TranscriptResult:
-    """Transcribe audio via Groq Whisper API (``whisper-large-v3-turbo``) with word timings.
+    """Transcribe a <=24-minute audio slice via Groq Whisper API with word timings.
 
-    Compresses input to 16kHz mono 32kbps MP3, splits into 30-minute chunks if >24 MB,
-    offsets all segment/word timestamps accurately, and caches UTF-8 JSON to
-    ``work/<job_id>/transcript.json``.
+    Respects Groq's 1800s/hr ASPH free-tier limit by capping every single run at
+    ``MAX_AUDIO_SLICE_SEC`` (1440s), applying absolute source timestamp offsets,
+    retrying once with ``whisper-large-v3`` on 413/429, and caching UTF-8 JSON.
     """
     del device, compute_type
     audio_resolved = audio_path.resolve()
@@ -452,32 +570,64 @@ def transcribe_audio(
             raise RuntimeError("groq SDK is not installed. Run: pip install -r requirements.txt") from exc
         client = Groq(api_key=resolved_key)
 
+    win_start = max(0.0, float(start_sec))
+    source_dur = _probe_audio_duration_sec(audio_resolved)
+    target_end: Optional[float] = float(end_sec) if end_sec is not None else (source_dur if source_dur > 0.0 else None)
+    if target_end is not None and source_dur > 0.0:
+        target_end = min(target_end, source_dur)
+
+    if enforce_duration_cap and target_end is not None and (target_end - win_start) > max_slice_sec:
+        target_end = round(win_start + max_slice_sec, 3)
+        print(
+            f"  [GROQ][INFO] Duration cap active: slicing audio window "
+            f"{win_start:.1f}s-{target_end:.1f}s (max {int(max_slice_sec)}s/run under 1800s/hr ASPH)."
+        )
+
+    slice_dur: Optional[float] = (
+        round(max(0.0, target_end - win_start), 3) if target_end is not None else None
+    )
+    use_full_extract = win_start <= 0.0 and (
+        target_end is None or source_dur <= 0.0 or target_end >= source_dur - 0.5
+    )
+
     all_segments: list[TranscriptSegment] = []
     all_words: list[WordTimestamp] = []
     detected_language = language or "unknown"
-    cumulative_offset = 0.0
+    cumulative_offset = round(win_start, 3)
+    active_model_used = resolved_model
 
     with tempfile.TemporaryDirectory(prefix="clipforge_groq_") as tmp_dir:
         tmp_root = Path(tmp_dir)
-        compressed_mp3 = extract_compressed_mp3_for_groq(audio_resolved, tmp_root / "audio.mp3")
+        mp3_out = tmp_root / "audio.mp3"
+        if use_full_extract:
+            compressed_mp3 = extract_compressed_mp3_for_groq(audio_resolved, mp3_out)
+        else:
+            compressed_mp3 = extract_audio_slice_mp3_for_groq(
+                audio_resolved,
+                mp3_out,
+                start_sec=win_start,
+                duration_sec=slice_dur,
+            )
         mp3_mb = compressed_mp3.stat().st_size / (1024 * 1024)
         chunks = split_audio_into_chunks(compressed_mp3, tmp_root / "chunks")
+        win_label = (
+            f"{win_start:.0f}s-{target_end:.0f}s"
+            if target_end is not None
+            else f"{win_start:.0f}s-end"
+        )
         print(
-            f"  [GROQ] Model={resolved_model} | Audio={mp3_mb:.2f} MB | "
-            f"Chunks={len(chunks)}"
+            f"  [GROQ] Model={resolved_model} | Window={win_label} | "
+            f"Audio={mp3_mb:.2f} MB | Chunks={len(chunks)}"
         )
 
         for idx, chunk_path in enumerate(chunks, start=1):
-            create_kwargs: dict[str, Any] = {
-                "file": (chunk_path.name, chunk_path.read_bytes()),
-                "model": resolved_model,
-                "response_format": "verbose_json",
-                "timestamp_granularities": ["word", "segment"],
-            }
-            if language:
-                create_kwargs["language"] = language
-
-            response = client.audio.transcriptions.create(**create_kwargs)
+            response, model_used = _call_groq_transcription_with_fallback(
+                client=client,
+                chunk_path=chunk_path,
+                primary_model=active_model_used,
+                language=language,
+            )
+            active_model_used = model_used
             chunk_segs, chunk_words, chunk_lang, resp_dur = parse_groq_verbose_response(
                 response=response,
                 offset_sec=cumulative_offset,
@@ -492,8 +642,10 @@ def transcribe_audio(
             chunk_dur = probed_dur if probed_dur > 0.0 else resp_dur
             cumulative_offset = round(cumulative_offset + max(0.0, chunk_dur), 3)
 
-    if cumulative_offset <= 0.0 and all_segments:
+    if cumulative_offset <= win_start and all_segments:
         cumulative_offset = all_segments[-1].end
+    if target_end is not None:
+        cumulative_offset = max(cumulative_offset, round(target_end, 3))
     if cumulative_offset <= 0.0:
         raise RuntimeError(f"Groq transcription produced zero duration for: {audio_resolved}")
 
@@ -501,7 +653,7 @@ def transcribe_audio(
         language=detected_language,
         language_probability=1.0,
         duration_sec=round(cumulative_offset, 3),
-        model_used=resolved_model,
+        model_used=active_model_used,
         device_used="groq_api",
         compute_type_used="cloud",
         segments=all_segments,

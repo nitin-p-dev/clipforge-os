@@ -989,7 +989,7 @@ def test_cpu_groq_whisper_and_permanent_skip() -> None:
         with (
             patch("core.transcribe.extract_compressed_mp3_for_groq", return_value=c1),
             patch("core.transcribe.split_audio_into_chunks", return_value=[c1, c2]),
-            patch("core.transcribe._probe_audio_duration_sec", side_effect=[1800.0, 120.0]),
+            patch("core.transcribe._probe_audio_duration_sec", side_effect=[0.0, 1800.0, 120.0]),
         ):
             tx = transcribe_audio(
                 audio_path=dummy_audio,
@@ -1089,6 +1089,224 @@ def test_cpu_groq_whisper_and_permanent_skip() -> None:
     print("[PASS] (j) CPU libx264 flags, Groq chunked offset mapping, and permanent error auto-skip + lock cleanup verified.")
 
 
+def test_groq_window_slicing_cache_and_quota_fallback() -> None:
+    import types
+    from core.transcribe import (
+        AUDIO_SLICE_OVERLAP_SEC,
+        MAX_AUDIO_SLICE_SEC,
+        GroqQuotaExhaustedError,
+        compute_audio_windows,
+        transcribe_audio,
+    )
+
+    # 1. Exact 51-minute (3082s) sequential window plan (<=1440s each, 30s overlap)
+    assert MAX_AUDIO_SLICE_SEC == 1440 and AUDIO_SLICE_OVERLAP_SEC == 30
+    wins = compute_audio_windows(3082.0)
+    assert wins == [(0.0, 1440.0), (1410.0, 2850.0), (2820.0, 3082.0)], f"Unexpected windows: {wins}"
+    assert all((e - s) <= 1440.0 for s, e in wins)
+    assert compute_audio_windows(900.0) == [(0.0, 900.0)]
+
+    # 2. Duration clamp + 413/429 retry once with whisper-large-v3 + GroqQuotaExhaustedError
+    class _QuotaErr(Exception):
+        def __init__(self, code: int, msg: str) -> None:
+            super().__init__(msg)
+            self.status_code = code
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        dummy_audio = tmp_path / "long_51m.wav"
+        dummy_audio.write_bytes(b"RIFF")
+        slice_mp3 = tmp_path / "slice.mp3"
+        slice_mp3.write_bytes(b"ID3")
+
+        seen_models: list[str] = []
+        seen_extract_args: list[tuple[float, Optional[float]]] = []
+        ok_resp = types.SimpleNamespace(
+            language="hi",
+            duration=1440.0,
+            text="Joke line",
+            segments=[{"id": 0, "start": 2.0, "end": 5.0, "text": "Joke line"}],
+            words=[{"word": "Joke", "start": 2.0, "end": 2.6}],
+        )
+
+        class _RetryTranscriptions:
+            def create(self, **kw: Any) -> Any:
+                seen_models.append(kw["model"])
+                if kw["model"] == "whisper-large-v3-turbo":
+                    raise _QuotaErr(413, "413 rate_limit_exceeded ASPH limit 1800s")
+                return ok_resp
+
+        def _fake_extract(inp: Path, out: Path, start_sec: float = 0.0, duration_sec: Optional[float] = None) -> Path:
+            seen_extract_args.append((start_sec, duration_sec))
+            return slice_mp3
+
+        fake_client = types.SimpleNamespace(audio=types.SimpleNamespace(transcriptions=_RetryTranscriptions()))
+        with (
+            patch("core.transcribe._probe_audio_duration_sec", side_effect=[3082.0, 1440.0]),
+            patch("core.transcribe.extract_audio_slice_mp3_for_groq", side_effect=_fake_extract),
+            patch("core.transcribe.split_audio_into_chunks", return_value=[slice_mp3]),
+        ):
+            tx = transcribe_audio(
+                audio_path=dummy_audio,
+                cache_path=tmp_path / "w1.json",
+                groq_client=fake_client,
+                start_sec=1410.0,
+                end_sec=3082.0,  # Intentionally > 1440s to verify hard cap clamp!
+            )
+        assert seen_extract_args == [(1410.0, 1440.0)], f"Expected clamped 1440s slice, got {seen_extract_args}"
+        assert seen_models == ["whisper-large-v3-turbo", "whisper-large-v3"]
+        assert tx.model_used == "whisper-large-v3"
+        assert tx.words[0].start == 1412.0  # 2.0s + 1410.0s absolute offset!
+
+        # Both models exhausted -> raises GroqQuotaExhaustedError
+        class _AlwaysQuota:
+            def create(self, **kw: Any) -> Any:
+                raise _QuotaErr(429, "Too many requests ASPH")
+
+        fake_exhausted = types.SimpleNamespace(audio=types.SimpleNamespace(transcriptions=_AlwaysQuota()))
+        try:
+            with (
+                patch("core.transcribe._probe_audio_duration_sec", side_effect=[3082.0, 1440.0]),
+                patch("core.transcribe.extract_audio_slice_mp3_for_groq", side_effect=_fake_extract),
+                patch("core.transcribe.split_audio_into_chunks", return_value=[slice_mp3]),
+            ):
+                transcribe_audio(
+                    audio_path=dummy_audio,
+                    cache_path=tmp_path / "w_fail.json",
+                    groq_client=fake_exhausted,
+                    start_sec=0.0,
+                )
+            raise AssertionError("Expected GroqQuotaExhaustedError")
+        except GroqQuotaExhaustedError:
+            pass
+
+    # 3. Multi-run 51-min autonomous lifecycle: W0 -> quota warn (stays ACTIVE) -> W1 -> W2 cache hit (EXHAUSTED)
+    class _CachingFakeBridge(_FakeAutonomousBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cache_store: dict[str, str] = {}
+
+        def upload_transcript_cache(self, storage_path: str, payload_json: str) -> str:
+            self.cache_store[storage_path] = payload_json
+            return storage_path
+
+        def download_transcript_cache(self, storage_path: str) -> Optional[str]:
+            return self.cache_store.get(storage_path)
+
+    bridge = _CachingFakeBridge()
+    src_url = "https://youtu.be/Ay4UvE4_hcU"
+    vid, _, _ = bridge.enqueue_source_video(src_url)
+    alerts: list[tuple[str, str]] = []
+    settings = get_settings(reload=True).model_copy(
+        update={
+            "supabase_url": "https://example.supabase.co",
+            "supabase_service_key": "fake-service-key-for-unit-test",
+            "gemini_api_key": "fake-gemini-key-for-unit-test",
+            "groq_api_key": "fake-groq-key-for-unit-test",
+        }
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        dummy_video = tmp_path / "source.mp4"
+        dummy_audio = tmp_path / "audio.wav"
+        dummy_video.write_bytes(b"mp4")
+        dummy_audio.write_bytes(b"wav")
+
+        # Pre-seed Window 2 cache to verify Run 4 uses 0 Groq calls
+        w2_tx = TranscriptResult(
+            language="hi",
+            duration_sec=3082.0,
+            segments=[TranscriptSegment(id=0, start=2825.0, end=2830.0, text="Finale", words=[WordTimestamp(word="Finale", start=2825.0, end=2825.8)])],
+        )
+        bridge.upload_transcript_cache("transcripts/Ay4UvE4_hcU/w_2820_3082.json", json.dumps(w2_tx.model_dump(mode="json")))
+
+        def _fake_ingest_51m(source: Any, work_root: Path, cookies_path: Any = None) -> IngestResult:
+            return IngestResult(
+                job_id="yt_ay4uve4_hcu_test",
+                job_dir=tmp_path,
+                source_url=src_url,
+                title="51 Min Standup",
+                video_path=dummy_video,
+                audio_path=dummy_audio,
+                duration_sec=3082.0,
+                width=1280,
+                height=720,
+                fps=30.0,
+            )
+
+        transcribe_calls: list[tuple[float, Optional[float]]] = []
+        tx_mode = {"fail_quota": False}
+
+        def _fake_tx(audio_path: Path, **kw: Any) -> TranscriptResult:
+            s = float(kw.get("start_sec", 0.0))
+            e = kw.get("end_sec")
+            transcribe_calls.append((s, e))
+            if tx_mode["fail_quota"]:
+                raise GroqQuotaExhaustedError("429 ASPH exhausted")
+            return TranscriptResult(
+                language="hi",
+                duration_sec=float(e or 1440.0),
+                segments=[TranscriptSegment(id=0, start=s + 10.0, end=s + 15.0, text="Bit", words=[WordTimestamp(word="Bit", start=s + 10.0, end=s + 10.5)])],
+            )
+
+        def _fake_direct(**kw: Any) -> tuple[list[ClipPlan], bool]:
+            tx_in: TranscriptResult = kw["transcript"]
+            base = tx_in.segments[0].start
+            return [_make_clip(f"clip_{int(base)}", base, base + 42.0, score=90)], True
+
+        def _fake_render(**kw: Any) -> tuple[list[RenderedClip], Path]:
+            plan: ClipPlan = kw["manifest"].clips[0]
+            rc = RenderedClip(
+                clip_id=plan.clip_id,
+                output_path=dummy_video,
+                duration_sec=42.0,
+                file_size_bytes=2_000_000,
+                encoder_used="libx264",
+                plan=plan,
+            )
+            rep = tmp_path / "render_report.json"
+            rep.write_text("{}", encoding="utf-8")
+            return [rc], rep
+
+        with (
+            patch("run_pipeline.SupabaseBridge", return_value=bridge),
+            patch("run_pipeline.ingest_source", side_effect=_fake_ingest_51m),
+            patch("run_pipeline.transcribe_audio", side_effect=_fake_tx),
+            patch("run_pipeline.direct_clips_with_exhaustion", side_effect=_fake_direct),
+            patch("run_pipeline.render_job_clips", side_effect=_fake_render),
+            patch("run_pipeline.send_alert", side_effect=lambda t, m, **kw: alerts.append((t, m))),
+        ):
+            # Run 1: Window 0 (0-1440s) -> cached, next=1, stays ACTIVE
+            assert _run_auto_source_pipeline(_make_console(), settings, 6, 2, None, "publish") == 0
+            assert bridge.sources[vid.id].status == "ACTIVE"
+            assert "transcripts/Ay4UvE4_hcU/w_0_1440.json" in bridge.cache_store
+            assert bridge.state[f"source_window_progress_{vid.id}"]["next_window_index"] == 1
+
+            # Run 2: Window 1 hits Groq 429 quota -> stays ACTIVE, alert sent, lock cleared, next stays 1
+            tx_mode["fail_quota"] = True
+            assert _run_auto_source_pipeline(_make_console(), settings, 6, 2, None, "publish") == 0
+            assert bridge.sources[vid.id].status == "ACTIVE"
+            assert bridge.state[f"source_window_progress_{vid.id}"]["next_window_index"] == 1
+            assert any("Groq hourly audio quota reached" in title for title, _ in alerts)
+
+            # Run 3: Window 1 succeeds -> cached, next=2, still ACTIVE
+            tx_mode["fail_quota"] = False
+            assert _run_auto_source_pipeline(_make_console(), settings, 6, 2, None, "publish") == 0
+            assert bridge.sources[vid.id].status == "ACTIVE"
+            assert "transcripts/Ay4UvE4_hcU/w_1410_2850.json" in bridge.cache_store
+            assert bridge.state[f"source_window_progress_{vid.id}"]["next_window_index"] == 2
+
+            # Run 4: Window 2 hits Supabase cache (0 extra transcribe calls!) -> EXHAUSTED
+            calls_before = len(transcribe_calls)
+            assert _run_auto_source_pipeline(_make_console(), settings, 6, 2, None, "publish") == 0
+            assert len(transcribe_calls) == calls_before
+            assert bridge.sources[vid.id].status == "EXHAUSTED"
+            assert bridge.lock_cleared_count == 4
+
+    print("[PASS] (k) 24-min window slicing, 30s overlap, Supabase transcript cache, 413/429 whisper-large-v3 fallback, and quota-safe ACTIVE hold verified.")
+
+
 def main() -> int:
     print("=" * 72)
     print("ClipForge-OS v2 Autonomous Factory Verification Suite")
@@ -1103,6 +1321,7 @@ def main() -> int:
     test_head_of_line_unblocking_and_ist_window_cap()
     test_ytdlp_drm_false_positive_fallback()
     test_cpu_groq_whisper_and_permanent_skip()
+    test_groq_window_slicing_cache_and_quota_fallback()
     print("=" * 72)
     print("All v2 autonomous factory tests PASSED.")
     return 0

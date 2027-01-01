@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import sys
 import json
+import re
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,14 +15,76 @@ from rich.table import Table
 
 from core.config import Settings, get_settings, is_configured_value
 from core.director import direct_clips_with_exhaustion, generate_clip_manifest
-from core.ingest import PermanentSourceError, ingest_source, is_permanent_source_error
+from core.ingest import (
+    PermanentSourceError,
+    _extract_youtube_id,
+    ingest_source,
+    is_permanent_source_error,
+)
 from core.models import ClipManifest, TransformConfig
 from core.notifier import send_alert
 from core.renderer import render_job_clips
-from core.transcribe import transcribe_audio
+from core.transcribe import (
+    AUDIO_SLICE_OVERLAP_SEC,
+    MAX_AUDIO_SLICE_SEC,
+    GroqQuotaExhaustedError,
+    TranscriptResult,
+    compute_audio_windows,
+    save_transcript_cache,
+    transcribe_audio,
+)
 from publisher.supabase_bridge import SupabaseBridge
 
 STAGES = ("ingest", "transcribe", "director", "render", "publish")
+
+
+def _window_progress_state_key(source_id: int) -> str:
+    return f"source_window_progress_{source_id}"
+
+
+def _build_transcript_storage_path(
+    source_url: str,
+    job_id: str,
+    window_start: float,
+    window_end: float,
+) -> str:
+    raw_id = _extract_youtube_id(source_url) or job_id
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_id).strip("_") or "video"
+    return f"transcripts/{safe_id}/w_{int(round(window_start))}_{int(round(window_end))}.json"
+
+
+def _load_remote_transcript_cache(
+    bridge: SupabaseBridge,
+    storage_path: str,
+    local_cache_path: Path,
+) -> TranscriptResult | None:
+    if not hasattr(bridge, "download_transcript_cache"):
+        return None
+    try:
+        raw_json = bridge.download_transcript_cache(storage_path)
+        if not raw_json:
+            return None
+        parsed = TranscriptResult.model_validate_json(raw_json)
+        save_transcript_cache(parsed, local_cache_path)
+        return parsed
+    except Exception as exc:
+        print(f"  [CACHE][WARN] Could not load remote transcript cache ({storage_path}): {exc}")
+        return None
+
+
+def _save_remote_transcript_cache(
+    bridge: SupabaseBridge,
+    storage_path: str,
+    transcript: TranscriptResult,
+) -> None:
+    if not hasattr(bridge, "upload_transcript_cache"):
+        return
+    try:
+        payload_json = json.dumps(transcript.model_dump(mode="json"), ensure_ascii=False)
+        bridge.upload_transcript_cache(storage_path, payload_json)
+        print(f"  [CACHE] Saved window transcript to Supabase Storage: {storage_path}")
+    except Exception as exc:
+        print(f"  [CACHE][WARN] Could not upload remote transcript cache ({storage_path}): {exc}")
 
 
 def _make_console() -> Console:
@@ -219,12 +282,21 @@ def _run_live_pipeline(
     console.print(
         f"[bold cyan][2/3 Transcribe][/bold cyan] {cache_label} -> {transcript_cache}"
     )
-    transcript = transcribe_audio(
-        audio_path=ingested.audio_path,
-        model_size=settings.whisper_model,
-        cache_path=transcript_cache,
-        api_key=settings.groq_api_key,
-    )
+    try:
+        transcript = transcribe_audio(
+            audio_path=ingested.audio_path,
+            model_size=settings.whisper_model,
+            cache_path=transcript_cache,
+            api_key=settings.groq_api_key,
+            start_sec=0.0,
+            max_slice_sec=MAX_AUDIO_SLICE_SEC,
+            enforce_duration_cap=True,
+        )
+    except GroqQuotaExhaustedError as exc:
+        console.print(
+            f"[yellow][WARN] Groq hourly audio quota reached — will retry next cycle. ({exc})[/yellow]"
+        )
+        return 1
     console.print(
         f"  Language: {transcript.language} ({transcript.language_probability:.2f}) | "
         f"Segments: {len(transcript.segments)} | Words: {len(transcript.words)}"
@@ -442,14 +514,106 @@ def _run_auto_source_pipeline(
             if stop_after == "ingest":
                 return 0
 
-            # 2. Transcribe via Groq Whisper API
-            transcript_cache = ingested.job_dir / "transcript.json"
-            transcript = transcribe_audio(
-                audio_path=ingested.audio_path,
-                model_size=settings.whisper_model,
-                cache_path=transcript_cache,
-                api_key=settings.groq_api_key,
+            # 2. Compute sequential <=24-minute window (30s overlap) to stay under Groq 1800s/hr ASPH
+            windows = compute_audio_windows(
+                ingested.duration_sec,
+                max_slice_sec=MAX_AUDIO_SLICE_SEC,
+                overlap_sec=AUDIO_SLICE_OVERLAP_SEC,
+            ) or [(0.0, round(ingested.duration_sec, 3))]
+            progress_key = _window_progress_state_key(active_source.id)
+            progress_state = bridge.get_system_state(progress_key) or {}
+            win_idx = int(progress_state.get("next_window_index", 0) or 0)
+            completed_windows: list[list[float]] = [
+                list(w) for w in (progress_state.get("completed_windows") or []) if len(w) >= 2
+            ]
+
+            if win_idx >= len(windows):
+                bridge.update_source_video_progress(
+                    source_id=active_source.id,
+                    status="EXHAUSTED",
+                    title=ingested.title,
+                )
+                send_alert(
+                    "Source Video Exhausted",
+                    f"Video id={active_source.id} ({ingested.title}) finished all {len(windows)} window(s). "
+                    "Marked EXHAUSTED.",
+                    level="INFO",
+                    settings=settings,
+                )
+                if switches_used < max_switches:
+                    remaining = bridge.get_active_or_queued_source_videos()
+                    if any(s.status == "QUEUED" for s in remaining):
+                        switches_used += 1
+                        continue
+                return 0
+
+            win_start, win_end = windows[win_idx]
+            is_final_window = (win_idx + 1) >= len(windows)
+            cache_storage_path = _build_transcript_storage_path(
+                source_url=active_source.youtube_url,
+                job_id=ingested.job_id,
+                window_start=win_start,
+                window_end=win_end,
             )
+            console.print(
+                f"  [cyan]Window {win_idx + 1}/{len(windows)}[/cyan]: "
+                f"{win_start:.0f}s-{win_end:.0f}s ({win_end - win_start:.0f}s, "
+                f"final={is_final_window})"
+            )
+
+            # 3. Transcribe window via Supabase cache or Groq Whisper API (<=1440s/run)
+            transcript_cache = ingested.job_dir / f"transcript_w{win_idx:02d}.json"
+            transcript = _load_remote_transcript_cache(
+                bridge=bridge,
+                storage_path=cache_storage_path,
+                local_cache_path=transcript_cache,
+            )
+            if transcript is not None:
+                console.print(
+                    f"  [green][CACHE HIT][/green] Loaded window transcript from Supabase Storage: "
+                    f"{cache_storage_path} (0s Groq ASPH used)"
+                )
+            else:
+                try:
+                    transcript = transcribe_audio(
+                        audio_path=ingested.audio_path,
+                        model_size=settings.whisper_model,
+                        cache_path=transcript_cache,
+                        api_key=settings.groq_api_key,
+                        start_sec=win_start,
+                        end_sec=win_end,
+                        max_slice_sec=MAX_AUDIO_SLICE_SEC,
+                        enforce_duration_cap=True,
+                    )
+                except GroqQuotaExhaustedError as exc:
+                    err_brief = "Groq hourly audio quota reached — will retry next cycle"
+                    try:
+                        bridge.update_source_video_progress(
+                            source_id=active_source.id,
+                            last_error=f"{err_brief}: {str(exc)[:300]}",
+                        )
+                    except Exception:
+                        pass
+                    send_alert(
+                        "[WARN] Groq hourly audio quota reached — will retry next cycle",
+                        f"Video id={active_source.id} ({ingested.title}) | "
+                        f"Window {win_idx + 1}/{len(windows)} ({win_start:.0f}s-{win_end:.0f}s)\n"
+                        f"Status kept as {active_source.status} (NOT marked FAILED/EXHAUSTED).\n"
+                        f"Detail: {str(exc)[:300]}",
+                        level="WARN",
+                        settings=settings,
+                    )
+                    console.print(
+                        f"[yellow][WARN] Groq hourly audio quota reached — will retry next cycle. "
+                        f"Keeping video id={active_source.id} as {active_source.status}.[/yellow]"
+                    )
+                    return 0
+                _save_remote_transcript_cache(
+                    bridge=bridge,
+                    storage_path=cache_storage_path,
+                    transcript=transcript,
+                )
+
             console.print(
                 f"  Language: {transcript.language} | Segments: {len(transcript.segments)} | "
                 f"Words: {len(transcript.words)}"
@@ -457,7 +621,7 @@ def _run_auto_source_pipeline(
             if stop_after == "transcribe":
                 return 0
 
-            # 3. Director with exhaustion memory (excluded_ranges)
+            # 4. Director with exhaustion memory (excluded_ranges)
             selected_clips, is_exhausted = direct_clips_with_exhaustion(
                 transcript=transcript,
                 source_title=ingested.title,
@@ -470,6 +634,34 @@ def _run_auto_source_pipeline(
             )
 
             if not selected_clips:
+                if not is_final_window:
+                    completed_windows.append([round(win_start, 2), round(win_end, 2)])
+                    bridge.set_system_state(
+                        progress_key,
+                        {
+                            "source_id": active_source.id,
+                            "total_duration_sec": round(ingested.duration_sec, 2),
+                            "window_size_sec": MAX_AUDIO_SLICE_SEC,
+                            "overlap_sec": AUDIO_SLICE_OVERLAP_SEC,
+                            "next_window_index": win_idx + 1,
+                            "completed_windows": completed_windows,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
+                    bridge.update_source_video_progress(
+                        source_id=active_source.id,
+                        status="ACTIVE",
+                        title=ingested.title,
+                    )
+                    msg = (
+                        f"Video id={active_source.id} ({ingested.title}) window "
+                        f"{win_idx + 1}/{len(windows)} ({win_start:.0f}s-{win_end:.0f}s) "
+                        "yielded 0 new clips; advancing to next window for next cycle."
+                    )
+                    console.print(f"[yellow]{msg}[/yellow]")
+                    send_alert("Window Advanced (More Windows Left)", msg, level="INFO", settings=settings)
+                    return 0
+
                 bridge.update_source_video_progress(
                     source_id=active_source.id,
                     status="EXHAUSTED",
@@ -551,7 +743,23 @@ def _run_auto_source_pipeline(
                 [round(c.start_sec, 2), round(c.end_sec, 2)] for c in manifest.clips
             ]
             merged_ranges = list(active_source.used_ranges) + new_ranges
-            next_status = "EXHAUSTED" if is_exhausted else "ACTIVE"
+            if len(windows) > 1:
+                completed_windows.append([round(win_start, 2), round(win_end, 2)])
+                bridge.set_system_state(
+                    progress_key,
+                    {
+                        "source_id": active_source.id,
+                        "total_duration_sec": round(ingested.duration_sec, 2),
+                        "window_size_sec": MAX_AUDIO_SLICE_SEC,
+                        "overlap_sec": AUDIO_SLICE_OVERLAP_SEC,
+                        "next_window_index": win_idx + 1,
+                        "completed_windows": completed_windows,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+                next_status = "EXHAUSTED" if is_final_window else "ACTIVE"
+            else:
+                next_status = "EXHAUSTED" if is_exhausted else "ACTIVE"
             total_gen = active_source.total_clips_generated + len(enqueued_rows)
             bridge.update_source_video_progress(
                 source_id=active_source.id,
@@ -563,6 +771,7 @@ def _run_auto_source_pipeline(
             send_alert(
                 "Autonomous Batch Published to Queue",
                 f"Video: {ingested.title} (id={active_source.id})\n"
+                f"Window: {win_idx + 1}/{len(windows)} ({win_start:.0f}s-{win_end:.0f}s)\n"
                 f"New clips enqueued: {len(enqueued_rows)}\n"
                 f"Total clips from video: {total_gen}\n"
                 f"Video status: {next_status}",
@@ -570,8 +779,8 @@ def _run_auto_source_pipeline(
                 settings=settings,
             )
             console.print(
-                f"[green]Auto-source complete: {len(enqueued_rows)} clip(s) queued, "
-                f"video status={next_status}.[/green]"
+                f"[green]Auto-source complete: window {win_idx + 1}/{len(windows)}, "
+                f"{len(enqueued_rows)} clip(s) queued, video status={next_status}.[/green]"
             )
             return 0
     except Exception as exc:

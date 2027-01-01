@@ -264,6 +264,42 @@ class SupabaseBridge:
                 return len(payload) > 0
         return True
 
+    def upload_transcript_cache(self, storage_path: str, payload_json: str) -> str:
+        """Upload a lightweight cached window transcript JSON to Supabase Storage."""
+        clean_path = storage_path.strip().lstrip("/")
+        encoded_path = _encode_storage_path(clean_path)
+        upload_url = f"{self.supabase_url}/storage/v1/object/{self.bucket}/{encoded_path}"
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.post(
+                upload_url,
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "x-upsert": "true",
+                    }
+                ),
+                content=payload_json.encode("utf-8"),
+            )
+            self._raise_for_status(resp, f"transcript cache upload ({clean_path})")
+        return clean_path
+
+    def download_transcript_cache(self, storage_path: str) -> Optional[str]:
+        """Download cached window transcript JSON from Supabase Storage, or None if missing."""
+        clean_path = storage_path.strip().lstrip("/")
+        encoded_path = _encode_storage_path(clean_path)
+        download_url = f"{self.supabase_url}/storage/v1/object/{self.bucket}/{encoded_path}"
+        with httpx.Client(timeout=30.0) as client:
+            resp = client.get(download_url, headers=self._headers())
+            if resp.status_code == 404:
+                return None
+            if resp.status_code == 400 and any(
+                marker in resp.text.lower()
+                for marker in ("not found", "nosuchkey", "object not found")
+            ):
+                return None
+            self._raise_for_status(resp, f"transcript cache download ({clean_path})")
+            return resp.text
+
     def _latest_pending_scheduled_at(self) -> Optional[datetime]:
         """Return latest scheduled_at among pending queue rows so new batches stagger cleanly."""
         query_url = f"{self.supabase_url}/rest/v1/clips_queue"
