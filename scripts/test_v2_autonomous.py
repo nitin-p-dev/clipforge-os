@@ -1086,7 +1086,38 @@ def test_cpu_groq_whisper_and_permanent_skip() -> None:
     assert bridge.sources[v2.id].total_clips_generated == 1
     assert bridge.lock_cleared_count == 1
     assert any("Skipped" in title for title, _ in alerts)
-    print("[PASS] (j) CPU libx264 flags, Groq chunked offset mapping, and permanent error auto-skip + lock cleanup verified.")
+
+    # 4. Verify YouTube bot/cookie errors are NOT treated as permanent FAILED errors
+    from core.ingest import YouTubeAuthBotError, is_permanent_source_error, is_youtube_auth_bot_error
+
+    bot_err = YouTubeAuthBotError("Sign in to confirm you're not a bot")
+    ip_err = RuntimeError("YouTube blocked datacenter IP after all fallback clients")
+    drm_err = RuntimeError("ERROR: [youtube] xyz: This video is DRM protected")
+    assert is_youtube_auth_bot_error(bot_err) and not is_permanent_source_error(bot_err)
+    assert is_youtube_auth_bot_error(ip_err) and not is_permanent_source_error(ip_err)
+    assert is_permanent_source_error(drm_err) and not is_youtube_auth_bot_error(drm_err)
+
+    bot_bridge = _FakeAutonomousBridge()
+    bv, _, _ = bot_bridge.enqueue_source_video("https://youtube.com/watch?v=botblock999")
+    bot_alerts: list[tuple[str, str]] = []
+    with (
+        patch("run_pipeline.SupabaseBridge", return_value=bot_bridge),
+        patch("run_pipeline.ingest_source", side_effect=bot_err),
+        patch("run_pipeline.send_alert", side_effect=lambda t, m, **kw: bot_alerts.append((t, m))),
+    ):
+        bot_code = _run_auto_source_pipeline(
+            console=_make_console(),
+            settings=settings,
+            max_clips=6,
+            interval_hours=2,
+            cookies_path=None,
+            stop_after="publish",
+        )
+    assert bot_code == 0
+    assert bot_bridge.sources[bv.id].status == "ACTIVE"
+    assert bot_bridge.lock_cleared_count == 1
+    assert any("YouTube cookies expired" in title for title, _ in bot_alerts)
+    print("[PASS] (j) CPU libx264 flags, Groq chunked offset mapping, permanent error auto-skip, and bot/cookie ACTIVE hold + alert verified.")
 
 
 def test_groq_window_slicing_cache_and_quota_fallback() -> None:

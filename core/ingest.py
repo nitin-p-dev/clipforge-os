@@ -381,8 +381,10 @@ def _resolve_cookies_file(
 _BOT_CHECK_MARKERS = (
     "sign in to confirm",
     "not a bot",
+    "youtube blocked datacenter ip",
     "use --cookies",
     "cookies-from-browser",
+    "cookies expired",
     "login required",
     "bot detection",
     "http error 403",
@@ -404,26 +406,38 @@ _PERMANENT_ERROR_MARKERS = (
     "drm protected",
     "video unavailable",
     "private video",
-    "sign in to confirm",
     "this video has been removed",
     "account associated with this video has been terminated",
 )
+
+
+class YouTubeAuthBotError(RuntimeError):
+    """Raised when yt-dlp fails due to expired cookies or YouTube bot/IP auth gating."""
 
 
 class PermanentSourceError(RuntimeError):
     """Raised when all fallback clients fail due to a permanent YouTube source error."""
 
 
-def is_permanent_source_error(exc: Exception) -> bool:
-    """Return True when an error indicates an unrecoverable video restriction."""
-    msg = str(exc).lower()
-    return any(marker in msg for marker in _PERMANENT_ERROR_MARKERS)
-
-
 def _is_bot_check_error(exc: Exception) -> bool:
-    """Return True when yt-dlp fails due to YouTube bot-check / sign-in gating."""
+    """Return True when yt-dlp fails due to YouTube bot-check / cookie / datacenter IP gating."""
+    if isinstance(exc, YouTubeAuthBotError):
+        return True
     msg = str(exc).lower()
     return any(marker in msg for marker in _BOT_CHECK_MARKERS)
+
+
+def is_youtube_auth_bot_error(exc: Exception) -> bool:
+    """Public helper identifying cookie/IP auth failures (distinct from permanent errors)."""
+    return _is_bot_check_error(exc)
+
+
+def is_permanent_source_error(exc: Exception) -> bool:
+    """Return True only for true unrecoverable video restrictions (never bot/cookie auth)."""
+    if isinstance(exc, YouTubeAuthBotError) or _is_bot_check_error(exc):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _PERMANENT_ERROR_MARKERS)
 
 
 def _is_retryable_ytdlp_error(exc: Exception) -> bool:
@@ -557,10 +571,14 @@ def _download_url_with_ytdlp(
     if info is None:
         attempts_summary = "\n".join(f"  - {line}" for line in attempt_errors)
         combined_text = f"{last_error}\n{attempts_summary}".lower()
-        is_permanent = any(marker in combined_text for marker in _PERMANENT_ERROR_MARKERS)
-        if last_error is not None and _is_bot_check_error(last_error):
-            err_cls = PermanentSourceError if is_permanent else RuntimeError
-            raise err_cls(
+        has_bot_auth_error = (
+            last_error is not None and _is_bot_check_error(last_error)
+        ) or any(marker in combined_text for marker in _BOT_CHECK_MARKERS)
+        is_permanent = (not has_bot_auth_error) and any(
+            marker in combined_text for marker in _PERMANENT_ERROR_MARKERS
+        )
+        if has_bot_auth_error:
+            raise YouTubeAuthBotError(
                 f"YouTube blocked datacenter IP after all fallback clients "
                 f"({len(attempt_errors)} attempt(s)):\n"
                 f"{attempts_summary}\n"

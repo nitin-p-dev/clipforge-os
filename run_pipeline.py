@@ -17,9 +17,11 @@ from core.config import Settings, get_settings, is_configured_value
 from core.director import direct_clips_with_exhaustion, generate_clip_manifest
 from core.ingest import (
     PermanentSourceError,
+    YouTubeAuthBotError,
     _extract_youtube_id,
     ingest_source,
     is_permanent_source_error,
+    is_youtube_auth_bot_error,
 )
 from core.models import ClipManifest, TransformConfig
 from core.notifier import send_alert
@@ -479,8 +481,34 @@ def _run_auto_source_pipeline(
                     cookies_path=effective_cookies,
                 )
             except Exception as exc:
+                err_brief = " ".join(str(exc).splitlines()).strip()[:500]
+                if isinstance(exc, YouTubeAuthBotError) or is_youtube_auth_bot_error(exc):
+                    try:
+                        bridge.update_source_video_progress(
+                            source_id=active_source.id,
+                            last_error=f"YouTube cookies/bot auth error: {err_brief[:300]}",
+                        )
+                    except Exception:
+                        pass
+                    alert_msg = (
+                        "[WARN] YouTube cookies expired — upload a fresh cookies.txt "
+                        "to Kaggle yt-cookies dataset"
+                    )
+                    send_alert(
+                        alert_msg,
+                        f"Video id={active_source.id} ({active_source.youtube_url}) hit a "
+                        f"YouTube cookie/bot auth block.\n"
+                        f"Status kept as {active_source.status} (NOT marked FAILED).\n"
+                        f"Error: {err_brief[:300]}",
+                        level="WARN",
+                        settings=settings,
+                    )
+                    console.print(
+                        f"[yellow]{alert_msg}. Keeping video id={active_source.id} "
+                        f"as {active_source.status}.[/yellow]"
+                    )
+                    return 0
                 if isinstance(exc, PermanentSourceError) or is_permanent_source_error(exc):
-                    err_brief = " ".join(str(exc).splitlines()).strip()[:500]
                     bridge.update_source_video_progress(
                         source_id=active_source.id,
                         status="FAILED",
