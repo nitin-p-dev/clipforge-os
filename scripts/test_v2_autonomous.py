@@ -146,7 +146,13 @@ class _FakeAutonomousBridge:
         self.lock_cleared_count += 1
         self.state["kaggle_run_lock"] = {"locked": False}
 
-    def enqueue_rendered_clips(self, manifest: Any, render_report: Any, interval_hours: Any = None) -> list[Any]:
+    def enqueue_rendered_clips(
+        self,
+        manifest: Any,
+        render_report: Any,
+        interval_hours: Any = None,
+        window_index: Any = None,
+    ) -> list[Any]:
         self.enqueued_calls += 1
         return list(manifest.clips)
 
@@ -1338,6 +1344,220 @@ def test_groq_window_slicing_cache_and_quota_fallback() -> None:
     print("[PASS] (k) 24-min window slicing, 30s overlap, Supabase transcript cache, 413/429 whisper-large-v3 fallback, and quota-safe ACTIVE hold verified.")
 
 
+def test_multiwindow_unique_paths_grace_lookahead_and_spacing() -> None:
+    from publisher.supabase_bridge import SupabaseBridge, _parse_iso_dt, build_unique_storage_path
+
+    # 0. Python 3.10 safety on PostgreSQL 5-digit fractional seconds
+    parsed_pg = _parse_iso_dt("2027-01-02T06:32:46.11841+00:00")
+    assert parsed_pg.microsecond == 118410
+
+    # 1. Multi-window unique paths never collide even when renderer emitted clip_01.mp4/clip_02.mp4
+    p_w1_1 = _make_clip("w1_c1", 100.0, 142.0)
+    p_w1_2 = _make_clip("w1_c2", 200.0, 242.0)
+    p_w2_1 = _make_clip("w2_c1", 1410.0, 1452.0)
+    p_w2_2 = _make_clip("w2_c2", 1510.0, 1552.0)
+    paths = [
+        build_unique_storage_path("yt_vid1", "clip_01.mp4", p_w1_1, window_index=1),
+        build_unique_storage_path("yt_vid1", "clip_02.mp4", p_w1_2, window_index=1),
+        build_unique_storage_path("yt_vid1", "clip_01.mp4", p_w2_1, window_index=2),
+        build_unique_storage_path("yt_vid1", "clip_02.mp4", p_w2_2, window_index=2),
+    ]
+    assert len(set(paths)) == 4, f"Expected 4 unique paths, got {paths}"
+    assert paths[0] == "jobs/yt_vid1/w01_clip_01_100-142.mp4"
+    assert paths[2] == "jobs/yt_vid1/w02_clip_01_1410-1452.mp4"
+    # Already-stamped renderer filename is preserved without double-suffixing
+    assert (
+        build_unique_storage_path("yt_vid1", "w03_clip_01_2820-2862.mp4", p_w2_1, window_index=3)
+        == "jobs/yt_vid1/w03_clip_01_2820-2862.mp4"
+    )
+
+    # 2. Enqueue scheduling & non-destructive duplicate protection
+    ist_tz = get_ist_tz()
+    t_1600 = datetime(2027, 1, 2, 16, 0, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    t_1622 = datetime(2027, 1, 2, 16, 22, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    t_1800 = datetime(2027, 1, 2, 18, 0, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    t_1810 = datetime(2027, 1, 2, 18, 10, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+    t_1822 = datetime(2027, 1, 2, 18, 22, 0, tzinfo=ist_tz).astimezone(timezone.utc)
+
+    from core.models import ClipManifest
+
+    class _FakeScheduleBridge(SupabaseBridge):
+        def __init__(self, settings: Any) -> None:
+            self.settings = settings
+            self.rows_by_path: dict[str, QueueRecord] = {}
+            self.rows_by_id: dict[str, QueueRecord] = {}
+            self.last_pub: Optional[datetime] = t_1600
+            self.counts: dict[str, int] = {"youtube": 0, "instagram": 0, "facebook": 0}
+            self._seq = 0
+
+        def upload_clip_video(self, local_path: Path, storage_path: str, max_size_mb: float = 48.0) -> str:
+            return f"https://example.com/{storage_path}"
+
+        def _get_pending_queue_bounds(self) -> tuple[int, Optional[dict[str, Any]], Optional[datetime]]:
+            pending = sorted(
+                (r for r in self.rows_by_id.values() if "PENDING" in (r.ig_status, r.yt_status, r.fb_status)),
+                key=lambda r: (r.scheduled_at, r.created_at),
+            )
+            if not pending:
+                return 0, None, None
+            e = pending[0]
+            return (
+                len(pending),
+                {"id": e.id, "scheduled_at": e.scheduled_at.isoformat(), "retry_count": e.retry_count},
+                max(r.scheduled_at for r in pending),
+            )
+
+        def fetch_clip_by_storage_path(self, storage_path: str) -> Optional[QueueRecord]:
+            return self.rows_by_path.get(storage_path)
+
+        def insert_queue_row(self, payload: dict[str, Any]) -> QueueRecord:
+            sp = payload["storage_path"]
+            if sp in self.rows_by_path:
+                # Mirror resolution=ignore-duplicates: preserve original row & scheduled_at!
+                return self.rows_by_path[sp]
+            self._seq += 1
+            rec = QueueRecord(
+                id=f"row-{self._seq}",
+                created_at=t_1622 + timedelta(seconds=self._seq),
+                **payload,
+            )
+            self.rows_by_path[sp] = rec
+            self.rows_by_id[rec.id] = rec
+            return rec
+
+        def fetch_due_clips(
+            self,
+            limit: int = 25,
+            max_retries: int = 3,
+            grace_minutes: Optional[int] = None,
+            now_utc: Optional[datetime] = None,
+        ) -> list[QueueRecord]:
+            ref = now_utc or t_1800
+            gm = grace_minutes if grace_minutes is not None else self.settings.due_grace_minutes
+            cutoff = ref + timedelta(minutes=gm)
+            return sorted(
+                (
+                    r
+                    for r in self.rows_by_id.values()
+                    if "PENDING" in (r.ig_status, r.yt_status, r.fb_status)
+                    and r.retry_count < max_retries
+                    and r.scheduled_at <= cutoff
+                ),
+                key=lambda r: (r.scheduled_at, r.created_at),
+            )[:limit]
+
+        def fetch_clip_by_id(self, clip_id: str) -> Optional[QueueRecord]:
+            return self.rows_by_id.get(clip_id)
+
+        def get_last_published_at(self) -> Optional[datetime]:
+            return self.last_pub
+
+        def count_published_today(self, platform: str, now_utc: Optional[datetime] = None) -> int:
+            return self.counts[platform]
+
+        def update_clip_status(
+            self,
+            clip_id: str,
+            platform: str,
+            status: str,
+            remote_id: Optional[str] = None,
+            error_message: Optional[str] = None,
+            increment_retry: bool = False,
+        ) -> QueueRecord:
+            col, id_col = PLATFORM_COLUMN_MAP[platform]  # type: ignore[index]
+            upd: dict[str, Any] = {col: status}
+            if remote_id:
+                upd[id_col] = remote_id
+            if status == "PUBLISHED":
+                self.counts[platform] += 1
+                self.last_pub = t_1800
+                upd["published_at"] = t_1800
+            row = self.rows_by_id[clip_id].model_copy(update=upd)
+            self.rows_by_id[clip_id] = row
+            self.rows_by_path[row.storage_path] = row
+            return row
+
+        def cleanup_storage_if_complete(self, clip_row: QueueRecord) -> bool:
+            return not any(s == "PENDING" for s in (clip_row.ig_status, clip_row.yt_status, clip_row.fb_status))
+
+    cfg = get_settings(reload=True).model_copy(
+        update={
+            "enable_youtube": True,
+            "enable_instagram": True,
+            "enable_facebook": False,
+            "post_interval_hours": 2,
+            "due_grace_minutes": 45,
+            "max_daily_posts_per_platform": 6,
+            "publish_window_start_ist": 12,
+            "publish_window_end_ist": 23,
+        }
+    )
+    sb = _FakeScheduleBridge(cfg)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dummy_mp4 = Path(tmp) / "clip_01.mp4"
+        dummy_mp4.write_bytes(b"mp4")
+        m1 = ClipManifest(
+            source_url="https://youtu.be/vid1",
+            source_title="Multi Window",
+            source_duration_sec=3600.0,
+            clips=[p_w1_1, p_w1_2],
+        )
+        rep1 = {"job_id": "yt_vid1", "clips": [{"clip_id": "w1_c1", "output_path": str(dummy_mp4)}, {"clip_id": "w1_c2", "output_path": str(dummy_mp4)}]}
+        enq1 = sb.enqueue_rendered_clips(m1, rep1, interval_hours=2, window_index=1, now_utc=t_1622)
+        assert len(enq1) == 2
+        # Queue was empty -> clip 1 scheduled NOW (16:22), clip 2 at 18:22!
+        assert enq1[0].scheduled_at == t_1622
+        assert enq1[1].scheduled_at == t_1822
+        orig_w1_sched = enq1[0].scheduled_at
+
+        # Window 2 arrives with clip_01.mp4 & clip_02.mp4 -> MUST NOT overwrite Window 1 rows!
+        m2 = ClipManifest(
+            source_url="https://youtu.be/vid1",
+            source_title="Multi Window",
+            source_duration_sec=3600.0,
+            clips=[p_w2_1, p_w2_2],
+        )
+        rep2 = {"job_id": "yt_vid1", "clips": [{"clip_id": "w2_c1", "output_path": str(dummy_mp4)}, {"clip_id": "w2_c2", "output_path": str(dummy_mp4)}]}
+        enq2 = sb.enqueue_rendered_clips(m2, rep2, interval_hours=2, window_index=2, now_utc=t_1622 + timedelta(minutes=5))
+        assert len(enq2) == 2
+        assert len(sb.rows_by_id) == 4
+        assert sb.rows_by_id[enq1[0].id].scheduled_at == orig_w1_sched
+
+        # Duplicate retry of exact same Window 1 batch preserves original scheduled_at
+        enq1_dup = sb.enqueue_rendered_clips(m1, rep1, interval_hours=2, window_index=1, now_utc=t_1800)
+        assert sb.rows_by_id[enq1_dup[0].id].scheduled_at == orig_w1_sched
+
+    # 3. Kaggle finished at 16:22 -> clip #2 scheduled at 18:22 IST MUST publish on 18:00 IST cron (+45m grace)
+    sb.rows_by_id = {enq1[1].id: enq1[1], enq2[0].id: enq2[0]}
+    sb.rows_by_path = {r.storage_path: r for r in sb.rows_by_id.values()}
+    sb.last_pub = t_1600  # 120m before 18:00 (>= 75m min spacing!)
+    res_1800 = run_scheduler_cycle(
+        settings=cfg,
+        max_per_run=1,
+        bridge=sb,
+        now_utc=t_1800,
+        publisher_overrides={"youtube": lambda _r, _c: "yt_18", "instagram": lambda _r, _c: "ig_18"},
+    )
+    assert res_1800["published"] == {enq1[1].id: {"youtube": "yt_18", "instagram": "ig_18"}}
+
+    # 4. Rapid back-to-back run at 18:10 IST (only 10m after 18:00 publish) MUST be deferred by spacing guard!
+    res_1810 = run_scheduler_cycle(
+        settings=cfg,
+        max_per_run=1,
+        bridge=sb,
+        now_utc=t_1810,
+        publisher_overrides={"youtube": lambda _r, _c: "nope", "instagram": lambda _r, _c: "nope"},
+    )
+    assert res_1810["spacing_deferred"] is True and res_1810["published"] == {}
+
+    # 5. Clear diagnostics when earliest pending clip is beyond +45m grace lookahead
+    diag = sb.get_publish_diagnostics(max_retries=3, grace_minutes=45, now_utc=t_1600)
+    assert diag["total_pending"] == 1 and "grace lookahead" in diag["reason"]
+
+    print("[PASS] (l) Multi-window unique paths, ignore-duplicates, NOW() enqueue, +45m grace lookahead, spacing guard & diagnostics verified.")
+
+
 def main() -> int:
     print("=" * 72)
     print("ClipForge-OS v2 Autonomous Factory Verification Suite")
@@ -1353,6 +1573,7 @@ def main() -> int:
     test_ytdlp_drm_false_positive_fallback()
     test_cpu_groq_whisper_and_permanent_skip()
     test_groq_window_slicing_cache_and_quota_fallback()
+    test_multiwindow_unique_paths_grace_lookahead_and_spacing()
     print("=" * 72)
     print("All v2 autonomous factory tests PASSED.")
     return 0

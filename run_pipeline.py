@@ -757,15 +757,18 @@ def _run_auto_source_pipeline(
                 fonts_dir=settings.paths.fonts_dir,
                 pixabay_api_key=settings.pixabay_api_key,
                 pexels_api_key=settings.pexels_api_key,
+                file_prefix=f"w{win_idx:02d}_",
+                window_index=win_idx,
             )
             if stop_after == "render":
                 return 0
 
-            # 5. Enqueue rendered clips to Supabase
+            # 5. Enqueue rendered clips to Supabase (window-scoped unique storage paths)
             enqueued_rows = bridge.enqueue_rendered_clips(
                 manifest=manifest,
                 render_report=report_path,
                 interval_hours=interval_hours,
+                window_index=win_idx,
             )
             new_ranges = [
                 [round(c.start_sec, 2), round(c.end_sec, 2)] for c in manifest.clips

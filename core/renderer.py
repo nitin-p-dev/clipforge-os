@@ -420,6 +420,8 @@ def render_job_clips(
     pixabay_api_key: Optional[str] = None,
     pexels_api_key: Optional[str] = None,
     hook_banner_duration_sec: float = 3.0,
+    file_prefix: str = "",
+    window_index: Optional[int] = None,
 ) -> tuple[list[RenderedClip], Path]:
     """Execute full Phase 3 assembly for every clip in ``manifest`` and save report."""
     broll_cache_dir = work_root.resolve() / "cache" / "broll"
@@ -488,12 +490,16 @@ def render_job_clips(
             bgm_used_by_clip[clip_plan.clip_id] = "none (clean voice + SFX)"
             print(f"  [AUDIO] Clip {idx} mood={clip_mood} -> clean voice + SFX (no synthetic BGM)")
 
+        prefix = file_prefix.strip()
+        range_tag = f"{int(round(clip_plan.start_sec))}-{int(round(clip_plan.end_sec))}"
+        clip_stem = f"{prefix}clip_{idx:02d}_{range_tag}" if prefix else f"clip_{idx:02d}_{range_tag}"
+
         mixed_audio = mix_clip_audio(
             voice_wav_path=source_audio_path,
             clip_duration_sec=clip_dur,
             bgm_mood=clip_mood,
             sfx_cues=clip_plan.sfx_cues,
-            output_audio_path=clip_work_dir / f"clip_{idx:02d}_audio.wav",
+            output_audio_path=clip_work_dir / f"{clip_stem}_audio.wav",
             bgm_dir=bgm_dir,
             sfx_dir=sfx_dir,
             config=config.model_copy(update={"allow_synthetic_bgm": allow_synthetic}),
@@ -506,7 +512,7 @@ def render_job_clips(
             words=transcript.words,
             clip_start_sec=clip_plan.start_sec,
             clip_end_sec=clip_plan.end_sec,
-            output_ass_path=clip_work_dir / f"clip_{idx:02d}.ass",
+            output_ass_path=clip_work_dir / f"{clip_stem}.ass",
             style=config.caption_style,
             hook_title=clip_plan.hook_title if config.hook_banner_enabled else None,
             watermark_text=config.watermark_text,
@@ -517,7 +523,7 @@ def render_job_clips(
         )
 
         # 5. Composite MP4 render
-        out_mp4 = job_output_dir / f"clip_{idx:02d}.mp4"
+        out_mp4 = job_output_dir / f"{clip_stem}.mp4"
         rendered_clip = render_transformative_clip(
             source_video_path=source_video_path,
             clip_plan=clip_plan,
@@ -536,6 +542,7 @@ def render_job_clips(
     report_path = job_output_dir / "render_report.json"
     report_payload: dict[str, Any] = {
         "job_id": job_id,
+        "window_index": window_index,
         "source_url": manifest.source_url,
         "source_title": manifest.source_title,
         "rendered_at": datetime.now(timezone.utc).isoformat(),
@@ -545,6 +552,8 @@ def render_job_clips(
             {
                 "clip_id": r.clip_id,
                 "output_path": str(r.output_path),
+                "clip_start_sec": round(r.plan.start_sec, 3),
+                "clip_end_sec": round(r.plan.end_sec, 3),
                 "duration_sec": r.duration_sec,
                 "file_size_bytes": r.file_size_bytes,
                 "file_size_mb": round(r.file_size_bytes / (1024 * 1024), 2),

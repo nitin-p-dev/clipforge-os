@@ -78,6 +78,41 @@ def _count_today_ist(bridge: Any, platform: PlatformName, now_utc: datetime) -> 
         return int(bridge.count_published_today(platform))
 
 
+def _fmt_ist(dt: Optional[datetime]) -> str:
+    if dt is None:
+        return "none"
+    return dt.astimezone(get_ist_tz()).strftime("%Y-%m-%d %H:%M IST")
+
+
+def _print_no_due_diagnostics(
+    bridge: Any,
+    max_retries: int,
+    grace_minutes: int,
+    now_utc: datetime,
+    override_reason: Optional[str] = None,
+) -> None:
+    if not hasattr(bridge, "get_publish_diagnostics"):
+        if override_reason:
+            print(f"[DIAG] grace_window=+{grace_minutes}m | reason={override_reason}")
+        return
+    try:
+        diag = bridge.get_publish_diagnostics(
+            max_retries=max_retries,
+            grace_minutes=grace_minutes,
+            now_utc=now_utc,
+        )
+        print(
+            f"[DIAG] total_pending={diag['total_pending']} | "
+            f"earliest_pending_id={diag['earliest_pending_id'] or 'none'} | "
+            f"earliest_pending_at={_fmt_ist(diag['earliest_pending_at'])} | "
+            f"last_published_at={_fmt_ist(diag['last_published_at'])} | "
+            f"grace_window=+{diag['grace_minutes']}m | "
+            f"reason={override_reason or diag['reason']}"
+        )
+    except Exception as exc:
+        print(f"[DIAG][WARN] Could not fetch queue diagnostics: {exc}")
+
+
 def run_scheduler_cycle(
     settings: Optional[Settings] = None,
     dry_run: bool = False,
@@ -89,14 +124,18 @@ def run_scheduler_cycle(
     force_outside_window: bool = False,
     now_utc: Optional[datetime] = None,
     fetch_batch_size: int = DEFAULT_FETCH_BATCH_SIZE,
+    enforce_spacing: bool = True,
 ) -> dict[str, Any]:
-    """Execute one scheduled publishing cycle with IST window guard, FIFO scan, retries & cleanup."""
+    """Execute one scheduled publishing cycle with IST window guard, grace lookahead, spacing guard & FIFO scan."""
     cfg = settings or get_settings(reload=True)
     ref_now = now_utc or datetime.now(timezone.utc)
     now_ist = ref_now.astimezone(get_ist_tz())
     enabled_platforms = cfg.enabled_platforms()
     window_start = cfg.publish_window_start_ist
     window_end = cfg.publish_window_end_ist
+    grace_minutes = max(0, int(cfg.due_grace_minutes))
+    interval_hours = max(1, int(cfg.post_interval_hours or cfg.default_post_interval_hours or 2))
+    min_spacing_minutes = max(0, interval_hours * 60 - grace_minutes)
     bypass_window = force_outside_window or _env_truthy("FORCE_PUBLISH_OUTSIDE_WINDOW")
 
     print("=" * 72)
@@ -107,6 +146,7 @@ def run_scheduler_cycle(
         f"Publish Window    : {window_start:02d}:00-{window_end:02d}:59 IST "
         f"({'BYPASSED' if bypass_window else 'ENFORCED'})"
     )
+    print(f"Due Grace Window  : +{grace_minutes}m | Min Spacing: {min_spacing_minutes}m")
     print(f"Enabled Platforms : {', '.join(enabled_platforms) or 'none'}")
     print(f"Max Per Run       : {max_per_run}")
     print(f"Daily Cap/Platform: {cfg.max_daily_posts_per_platform} (IST calendar day)")
@@ -119,6 +159,7 @@ def run_scheduler_cycle(
         "processed_eligible": 0,
         "deferred_clips": [],
         "window_deferred": False,
+        "spacing_deferred": False,
         "published": {},
         "failed": {},
         "skipped_daily_limit": [],
@@ -158,17 +199,42 @@ def run_scheduler_cycle(
         one = active_bridge.fetch_clip_by_id(target_clip_id)
         due_clips = [one] if one is not None else []
     else:
+        if enforce_spacing and min_spacing_minutes > 0 and hasattr(active_bridge, "get_last_published_at"):
+            last_pub = active_bridge.get_last_published_at()
+            if last_pub is not None:
+                elapsed_min = (ref_now - last_pub).total_seconds() / 60.0
+                if elapsed_min < min_spacing_minutes:
+                    summary["spacing_deferred"] = True
+                    reason = (
+                        f"last clip published {int(round(elapsed_min))}m ago "
+                        f"(< min spacing {min_spacing_minutes}m)"
+                    )
+                    print("[INFO] No due clips ready to publish right now.")
+                    _print_no_due_diagnostics(
+                        active_bridge, max_retries, grace_minutes, ref_now, override_reason=reason
+                    )
+                    return summary
+
         scan_limit = max(fetch_batch_size, max_per_run * 5)
         try:
             due_clips = active_bridge.fetch_due_clips(
-                limit=scan_limit, max_retries=max_retries, now_utc=ref_now
+                limit=scan_limit,
+                max_retries=max_retries,
+                grace_minutes=grace_minutes,
+                now_utc=ref_now,
             )
         except TypeError:
-            due_clips = active_bridge.fetch_due_clips(limit=scan_limit, max_retries=max_retries)
+            try:
+                due_clips = active_bridge.fetch_due_clips(
+                    limit=scan_limit, max_retries=max_retries, now_utc=ref_now
+                )
+            except TypeError:
+                due_clips = active_bridge.fetch_due_clips(limit=scan_limit, max_retries=max_retries)
 
     summary["fetched"] = len(due_clips)
     if not due_clips:
         print("[INFO] No due clips ready to publish right now.")
+        _print_no_due_diagnostics(active_bridge, max_retries, grace_minutes, ref_now)
         return summary
 
     ist_reset_str = ist_day_start_utc(ref_now).astimezone(get_ist_tz()).strftime(

@@ -132,6 +132,7 @@ class Settings(BaseModel):
     max_daily_posts_per_platform: int = Field(default=6, ge=1, le=50)
     publish_window_start_ist: int = Field(default=12, ge=0, le=23)
     publish_window_end_ist: int = Field(default=23, ge=0, le=23)
+    due_grace_minutes: int = Field(default=45, ge=0, le=180)
     max_clip_size_mb: int = Field(default=44, ge=10, le=50)
     allow_synthetic_bgm: bool = Field(default=False)
 
@@ -215,6 +216,9 @@ class Settings(BaseModel):
             ),
             publish_window_end_ist=_parse_int(
                 os.getenv("PUBLISH_WINDOW_END_IST"), 23
+            ),
+            due_grace_minutes=_parse_int(
+                os.getenv("DUE_GRACE_MINUTES"), 45
             ),
             max_clip_size_mb=_parse_int(os.getenv("MAX_CLIP_SIZE_MB"), 44),
             allow_synthetic_bgm=_parse_bool(os.getenv("ALLOW_SYNTHETIC_BGM"), False),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -23,7 +24,7 @@ PlatformStatus = Literal["PENDING", "SKIPPED", "PUBLISHED", "FAILED"]
 SourceVideoStatus = Literal["QUEUED", "ACTIVE", "EXHAUSTED", "FAILED"]
 MAX_UPLOAD_SIZE_MB = 48.0
 IST_PEAK_HOURS: tuple[int, ...] = (12, 14, 16, 18, 20, 22)
-DUE_GRACE_MINUTES = 15
+DUE_GRACE_MINUTES = 45
 
 
 def get_ist_tz() -> tzinfo:
@@ -118,8 +119,37 @@ def _parse_iso_dt(value: Any) -> datetime:
     raw = str(value).strip()
     if raw.endswith("Z"):
         raw = raw[:-1] + "+00:00"
+    # Pad PostgreSQL variable fractional digits (e.g. .11841+00:00) for Python 3.10
+    raw = re.sub(
+        r"\.(\d{1,6})([+-]\d{2}:\d{2})$",
+        lambda m: f".{m.group(1).ljust(6, '0')}{m.group(2)}",
+        raw,
+    )
     dt = datetime.fromisoformat(raw)
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def build_unique_storage_path(
+    job_id: str,
+    local_filename: str,
+    plan: ClipPlan,
+    window_index: Optional[int] = None,
+) -> str:
+    """Build a collision-proof Supabase Storage path including window & timestamp range."""
+    name_path = Path(local_filename)
+    stem = name_path.stem
+    suffix = name_path.suffix or ".mp4"
+    range_tag = f"{int(round(plan.start_sec))}-{int(round(plan.end_sec))}"
+
+    # Already uniquely stamped by renderer (e.g., w03_clip_01_1410-1465.mp4)
+    if re.search(r"_\d+-\d+$", stem):
+        if window_index is not None and not re.match(r"^w\d+_", stem):
+            return f"jobs/{job_id}/w{int(window_index):02d}_{stem}{suffix}"
+        return f"jobs/{job_id}/{stem}{suffix}"
+
+    if window_index is not None and not re.match(r"^w\d+_", stem):
+        return f"jobs/{job_id}/w{int(window_index):02d}_{stem}_{range_tag}{suffix}"
+    return f"jobs/{job_id}/{stem}_{range_tag}{suffix}"
 
 
 def _encode_storage_path(storage_path: str) -> str:
@@ -300,42 +330,165 @@ class SupabaseBridge:
             self._raise_for_status(resp, f"transcript cache download ({clean_path})")
             return resp.text
 
+    def _get_pending_queue_bounds(
+        self,
+    ) -> tuple[int, Optional[dict[str, Any]], Optional[datetime]]:
+        """Return (pending_count, earliest_pending_row, latest_pending_scheduled_at)."""
+        query_url = f"{self.supabase_url}/rest/v1/clips_queue"
+        base_or = "(yt_status.eq.PENDING,ig_status.eq.PENDING,fb_status.eq.PENDING)"
+        with httpx.Client(timeout=20.0) as client:
+            earliest_resp = client.get(
+                query_url,
+                headers=self._headers({"Prefer": "count=exact"}),
+                params={
+                    "select": "id,scheduled_at,created_at,retry_count,title",
+                    "or": base_or,
+                    "order": "scheduled_at.asc,created_at.asc",
+                    "limit": "1",
+                },
+            )
+            self._raise_for_status(earliest_resp, "query earliest pending clip")
+            earliest_rows = earliest_resp.json()
+            total_pending = len(earliest_rows)
+            content_range = earliest_resp.headers.get("content-range", "")
+            if "/" in content_range:
+                total_str = content_range.split("/")[-1].strip()
+                if total_str.isdigit():
+                    total_pending = int(total_str)
+
+            latest_resp = client.get(
+                query_url,
+                headers=self._headers(),
+                params={
+                    "select": "scheduled_at",
+                    "or": base_or,
+                    "order": "scheduled_at.desc",
+                    "limit": "1",
+                },
+            )
+            self._raise_for_status(latest_resp, "query latest pending scheduled_at")
+            latest_rows = latest_resp.json()
+
+        earliest_row = earliest_rows[0] if earliest_rows else None
+        latest_dt = (
+            _parse_iso_dt(latest_rows[0]["scheduled_at"])
+            if latest_rows and latest_rows[0].get("scheduled_at")
+            else None
+        )
+        return total_pending, earliest_row, latest_dt
+
     def _latest_pending_scheduled_at(self) -> Optional[datetime]:
         """Return latest scheduled_at among pending queue rows so new batches stagger cleanly."""
+        _, _, latest_dt = self._get_pending_queue_bounds()
+        return latest_dt
+
+    def get_last_published_at(self) -> Optional[datetime]:
+        """Return the most recent published_at timestamp in clips_queue, or None."""
         query_url = f"{self.supabase_url}/rest/v1/clips_queue"
         params = {
-            "select": "scheduled_at",
-            "or": "(yt_status.eq.PENDING,ig_status.eq.PENDING,fb_status.eq.PENDING)",
-            "order": "scheduled_at.desc",
+            "select": "published_at",
+            "published_at": "not.is.null",
+            "order": "published_at.desc",
             "limit": "1",
         }
         with httpx.Client(timeout=20.0) as client:
             resp = client.get(query_url, headers=self._headers(), params=params)
-            self._raise_for_status(resp, "query latest scheduled_at")
+            self._raise_for_status(resp, "query last published_at")
             rows = resp.json()
-        if rows and rows[0].get("scheduled_at"):
-            return _parse_iso_dt(rows[0]["scheduled_at"])
+        if rows and rows[0].get("published_at"):
+            return _parse_iso_dt(rows[0]["published_at"])
         return None
+
+    def get_publish_diagnostics(
+        self,
+        max_retries: int = 3,
+        grace_minutes: Optional[int] = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Gather diagnostic metadata explaining why no clip was published."""
+        ref_now = now_utc or datetime.now(timezone.utc)
+        effective_grace = (
+            int(grace_minutes)
+            if grace_minutes is not None
+            else int(self.settings.due_grace_minutes)
+        )
+        total_pending, earliest_row, _ = self._get_pending_queue_bounds()
+        last_pub = self.get_last_published_at()
+        earliest_id = str(earliest_row["id"]) if earliest_row else None
+        earliest_dt = (
+            _parse_iso_dt(earliest_row["scheduled_at"])
+            if earliest_row and earliest_row.get("scheduled_at")
+            else None
+        )
+        earliest_retry = int(earliest_row.get("retry_count", 0)) if earliest_row else 0
+
+        if total_pending == 0 or earliest_dt is None:
+            reason = "queue has 0 PENDING clips"
+        elif earliest_retry >= max_retries:
+            reason = f"earliest PENDING clip reached retry_count={earliest_retry} (>={max_retries})"
+        else:
+            delta_min = int(round((earliest_dt - ref_now).total_seconds() / 60.0))
+            if delta_min > effective_grace:
+                reason = (
+                    f"earliest PENDING clip scheduled {delta_min}m ahead "
+                    f"(beyond +{effective_grace}m grace lookahead)"
+                )
+            else:
+                reason = "pending clip exists within grace window but failed retry/eligibility filter"
+
+        return {
+            "total_pending": total_pending,
+            "earliest_pending_id": earliest_id,
+            "earliest_pending_at": earliest_dt,
+            "earliest_retry_count": earliest_retry,
+            "last_published_at": last_pub,
+            "grace_minutes": effective_grace,
+            "reason": reason,
+        }
+
+    def compute_batch_schedule_slots(
+        self,
+        count: int,
+        interval_hours: int,
+        now_utc: datetime | None = None,
+    ) -> list[datetime]:
+        """Compute non-destructive UTC slots: NOW() when nothing is due, then +interval_hours.
+
+        - If NO pending clip exists OR no pending clip is currently due (earliest > NOW()),
+          slot 0 is set to NOW() so the very next AutoPost run publishes immediately.
+        - Subsequent slots space by ``interval_hours`` from ``max(NOW(), latest_pending)``.
+        - Existing queued clips are never modified or pushed into the future.
+        """
+        if count <= 0:
+            return []
+        ref_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        step = timedelta(hours=max(1, int(interval_hours)))
+        _, earliest_row, latest_dt = self._get_pending_queue_bounds()
+        earliest_dt = (
+            _parse_iso_dt(earliest_row["scheduled_at"])
+            if earliest_row and earliest_row.get("scheduled_at")
+            else None
+        )
+        anchor = max(ref_now, latest_dt) if latest_dt is not None else ref_now
+
+        slots: list[datetime] = []
+        nothing_due = earliest_dt is None or earliest_dt > ref_now
+        if nothing_due:
+            slots.append(ref_now)
+            for idx in range(1, count):
+                slots.append(anchor + (step * idx))
+        else:
+            for idx in range(count):
+                slots.append(anchor + (step * (idx + 1)))
+        return slots
 
     def compute_next_schedule_start(
         self,
         interval_hours: int,
         now_utc: datetime | None = None,
     ) -> datetime:
-        """Align 2h cadence to IST peak slots (12-22 IST); otherwise stagger cleanly."""
-        ref_now = now_utc or datetime.now(timezone.utc)
-        now_plus_5 = ref_now + timedelta(minutes=5)
-        latest = self._latest_pending_scheduled_at()
-        if interval_hours == 2:
-            if latest is None or latest < ref_now:
-                return next_ist_peak_slot(ref_now, inclusive=True)
-            next_after_latest = next_ist_peak_slot(latest, inclusive=False)
-            min_slot = next_ist_peak_slot(ref_now, inclusive=True)
-            return next_after_latest if next_after_latest >= min_slot else min_slot
-        if latest is None:
-            return now_plus_5
-        candidate = latest + timedelta(hours=max(1, interval_hours))
-        return candidate if candidate > now_plus_5 else now_plus_5
+        """Return first scheduled UTC slot for a new batch without pushing existing clips."""
+        return self.compute_batch_schedule_slots(1, interval_hours, now_utc=now_utc)[0]
 
     def _initial_platform_statuses(self) -> dict[str, PlatformStatus]:
         return {
@@ -344,8 +497,19 @@ class SupabaseBridge:
             "fb_status": "PENDING" if self.settings.enable_facebook else "SKIPPED",
         }
 
+    def fetch_clip_by_storage_path(self, storage_path: str) -> Optional[QueueRecord]:
+        """Fetch an existing clips_queue row by unique storage_path."""
+        clean_path = storage_path.strip().lstrip("/")
+        url = f"{self.supabase_url}/rest/v1/clips_queue"
+        params = {"select": "*", "storage_path": f"eq.{clean_path}", "limit": "1"}
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(url, headers=self._headers(), params=params)
+            self._raise_for_status(resp, f"fetch clip by storage_path ({clean_path})")
+            rows = resp.json()
+        return QueueRecord.model_validate(rows[0]) if rows else None
+
     def insert_queue_row(self, payload: dict[str, Any]) -> QueueRecord:
-        """Insert or upsert a clips_queue row (upserting on storage_path for idempotency)."""
+        """Insert a new clips_queue row without ever overwriting existing PENDING rows."""
         insert_url = f"{self.supabase_url}/rest/v1/clips_queue"
         with httpx.Client(timeout=20.0) as client:
             resp = client.post(
@@ -353,7 +517,7 @@ class SupabaseBridge:
                 headers=self._headers(
                     {
                         "Content-Type": "application/json",
-                        "Prefer": "return=representation,resolution=merge-duplicates",
+                        "Prefer": "return=representation,resolution=ignore-duplicates",
                     }
                 ),
                 params={"on_conflict": "storage_path"},
@@ -361,9 +525,18 @@ class SupabaseBridge:
             )
             self._raise_for_status(resp, "insert clips_queue row")
             rows = resp.json()
-        if not rows:
-            raise RuntimeError("Supabase insert returned no row representation.")
-        return QueueRecord.model_validate(rows[0])
+        if rows:
+            return QueueRecord.model_validate(rows[0])
+        existing = self.fetch_clip_by_storage_path(str(payload.get("storage_path", "")))
+        if existing is not None:
+            logger.info(
+                "Skipped duplicate storage_path '%s' (preserved existing row %s scheduled_at=%s).",
+                payload.get("storage_path"),
+                existing.id,
+                existing.scheduled_at.isoformat(),
+            )
+            return existing
+        raise RuntimeError("Supabase insert returned no row representation.")
 
     def enqueue_clip(
         self,
@@ -395,47 +568,53 @@ class SupabaseBridge:
         manifest: ClipManifest,
         render_report: dict[str, Any] | Path,
         interval_hours: int | None = None,
+        window_index: Optional[int] = None,
+        now_utc: datetime | None = None,
     ) -> list[QueueRecord]:
-        """Upload all rendered clips from a job, stagger scheduled_at, and enqueue rows."""
+        """Upload all rendered clips with window-unique paths and safe staggered scheduling."""
         if isinstance(render_report, Path):
             report_data = json.loads(render_report.read_text(encoding="utf-8"))
         else:
             report_data = render_report
 
         job_id = str(report_data["job_id"])
+        resolved_window_idx = (
+            window_index
+            if window_index is not None
+            else report_data.get("window_index")
+        )
         step_hours = max(
             1,
             int(
                 interval_hours
                 if interval_hours is not None
-                else self.settings.default_post_interval_hours
+                else (self.settings.post_interval_hours or self.settings.default_post_interval_hours)
             ),
         )
-        start_slot = self.compute_next_schedule_start(step_hours)
         plans_by_id = {clip.clip_id: clip for clip in manifest.clips}
+        report_items = [
+            item for item in report_data.get("clips", []) if str(item["clip_id"]) in plans_by_id
+        ]
+        planned_slots = self.compute_batch_schedule_slots(
+            len(report_items), step_hours, now_utc=now_utc
+        )
 
         enqueued: list[QueueRecord] = []
         errors: list[str] = []
-        for item in report_data.get("clips", []):
+        for idx, item in enumerate(report_items):
             clip_id = str(item["clip_id"])
             local_mp4 = Path(str(item["output_path"]))
-            plan = plans_by_id.get(clip_id)
-            if plan is None:
-                logger.warning("Skipping %s: clip_id not found in manifest.", clip_id)
-                continue
+            plan = plans_by_id[clip_id]
 
             try:
-                storage_path = f"jobs/{job_id}/{local_mp4.name}"
+                storage_path = build_unique_storage_path(
+                    job_id=job_id,
+                    local_filename=local_mp4.name,
+                    plan=plan,
+                    window_index=resolved_window_idx,
+                )
                 public_url = self.upload_clip_video(local_mp4, storage_path)
-                if step_hours == 2:
-                    if not enqueued:
-                        scheduled_at = start_slot
-                    else:
-                        scheduled_at = next_ist_peak_slot(
-                            enqueued[-1].scheduled_at, inclusive=False
-                        )
-                else:
-                    scheduled_at = start_slot + timedelta(hours=len(enqueued) * step_hours)
+                scheduled_at = planned_slots[idx]
                 record = self.enqueue_clip(
                     plan=plan,
                     source_url=manifest.source_url,
@@ -445,9 +624,9 @@ class SupabaseBridge:
                 )
                 enqueued.append(record)
                 print(
-                    f"  [UPLOADED] {local_mp4.name} "
+                    f"  [UPLOADED] {storage_path} "
                     f"({local_mp4.stat().st_size / (1024 * 1024):.2f} MB) -> "
-                    f"scheduled {scheduled_at.isoformat()}"
+                    f"scheduled {scheduled_at.astimezone(get_ist_tz()).strftime('%Y-%m-%d %H:%M IST')}"
                 )
             except Exception as exc:
                 err_msg = f"{local_mp4.name}: {exc}"
@@ -465,19 +644,24 @@ class SupabaseBridge:
         self,
         limit: int = 25,
         max_retries: int = 3,
-        grace_minutes: int = DUE_GRACE_MINUTES,
+        grace_minutes: Optional[int] = None,
         now_utc: datetime | None = None,
     ) -> list[QueueRecord]:
-        """Fetch rows due now (+ small cron-jitter grace) with >=1 PENDING platform."""
+        """Fetch rows due now (+ grace lookahead) ordered oldest scheduled_at, created_at first."""
         ref_now = now_utc or datetime.now(timezone.utc)
-        due_cutoff = (ref_now + timedelta(minutes=max(0, grace_minutes))).isoformat()
+        effective_grace = (
+            int(grace_minutes)
+            if grace_minutes is not None
+            else int(self.settings.due_grace_minutes)
+        )
+        due_cutoff = (ref_now + timedelta(minutes=max(0, effective_grace))).isoformat()
         url = f"{self.supabase_url}/rest/v1/clips_queue"
         params = {
             "select": "*",
             "scheduled_at": f"lte.{due_cutoff}",
             "retry_count": f"lt.{max_retries}",
             "or": "(yt_status.eq.PENDING,ig_status.eq.PENDING,fb_status.eq.PENDING)",
-            "order": "scheduled_at.asc",
+            "order": "scheduled_at.asc,created_at.asc",
             "limit": str(max(1, limit)),
         }
         with httpx.Client(timeout=20.0) as client:
